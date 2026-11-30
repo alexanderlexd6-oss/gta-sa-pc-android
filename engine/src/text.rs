@@ -108,7 +108,17 @@ pub fn render(lines: &[String], width: u32, height: u32, bg: [u8; 3], fg: [u8; 3
     if w == 0 || h == 0 {
         return px;
     }
-    let scale = scale_for(h);
+    // Elige la escala más grande con la que todo el texto cabe (mínimo 2 para que siga legible).
+    let mut scale = scale_for(h);
+    loop {
+        let margin = scale * 4;
+        let cols = w.saturating_sub(2 * margin) / (6 * scale);
+        let total: usize = if cols == 0 { 0 } else { lines.iter().map(|l| wrap(l, cols).len()).sum() };
+        if scale <= 2 || (cols > 0 && total * 9 * scale + 2 * margin <= h) {
+            break;
+        }
+        scale -= 1;
+    }
     let margin = scale * 4;
     let cell_w = 6 * scale;
     let line_h = 9 * scale;
@@ -202,6 +212,22 @@ mod tests {
         assert_eq!(wrap("", 5), vec![""]);
         assert_eq!(wrap("AB", 5), vec!["AB"]);
         assert_eq!(wrap("A      B", 3), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn many_lines_shrink_the_text_until_everything_fits() {
+        let lines: Vec<String> = (0..30).map(|i| format!("LINEA {i} XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX")).collect();
+        // Con la escala por defecto (5 en 720 px) solo caben ~15 líneas; encogiendo caben las 30.
+        let px = render(&lines, 1600, 720, BG, FG);
+        let last_row_with_fg = px
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(_, p)| p[..3] == FG)
+            .map(|(i, _)| i / 1600)
+            .max()
+            .unwrap();
+        assert!(last_row_with_fg > 500, "la última línea debe verse, fila {last_row_with_fg}");
+        assert!(last_row_with_fg < 720);
     }
 
     #[test]
