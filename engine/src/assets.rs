@@ -1,0 +1,216 @@
+//! Informes sobre los recursos del juego (por ahora: muestra de texturas de gta3.img).
+
+use crate::game::find_ci;
+use crate::img;
+use crate::txd::{self, TexInfo};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::time::Instant;
+
+const MAX_TXD_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct TxdStats {
+    pub txds_total: usize,
+    pub txds_read: usize,
+    pub txds_failed: usize,
+    pub first_error: Option<String>,
+    pub textures: usize,
+    pub formats: BTreeMap<String, usize>,
+    pub max_w: u16,
+    pub max_h: u16,
+    pub mip_sum: u64,
+    pub data_bytes: u64,
+    pub inconsistent: usize,
+    pub example_txd: Option<String>,
+    pub example: Vec<TexInfo>,
+}
+
+pub fn add_texture(s: &mut TxdStats, t: &TexInfo) {
+    s.textures += 1;
+    *s.formats.entry(t.format_name()).or_insert(0) += 1;
+    if (t.width as u32) * (t.height as u32) > (s.max_w as u32) * (s.max_h as u32) {
+        s.max_w = t.width;
+        s.max_h = t.height;
+    }
+    s.mip_sum += t.mip_levels as u64;
+    s.data_bytes += t.data_bytes;
+    if !t.data_consistent {
+        s.inconsistent += 1;
+    }
+}
+
+/// Lee hasta `sample` TXD repartidos uniformemente por el IMG `img_path`.
+pub fn sample_txds(img_path: &Path, sample: usize) -> Result<TxdStats, String> {
+    let file = File::open(img_path).map_err(|e| format!("{}: {e}", img_path.display()))?;
+    let mut r = BufReader::new(file);
+    let entries = img::read_directory(&mut r).map_err(|e| e.to_string())?;
+    let txds: Vec<_> = entries.iter().filter(|e| e.extension().as_deref() == Some("txd")).collect();
+
+    let mut st = TxdStats { txds_total: txds.len(), ..Default::default() };
+    if txds.is_empty() || sample == 0 {
+        return Ok(st);
+    }
+    let stride = (txds.len() / sample).max(1);
+    for e in txds.iter().step_by(stride).take(sample) {
+        if e.size > MAX_TXD_BYTES {
+            st.txds_failed += 1;
+            st.first_error.get_or_insert_with(|| format!("{}: tamaño absurdo", e.name));
+            continue;
+        }
+        let parsed = img::read_entry(&mut r, e).map_err(|x| x.to_string()).and_then(|b| txd::parse_txd(&b).map_err(|x| x.to_string()));
+        match parsed {
+            Ok(texs) => {
+                st.txds_read += 1;
+                for t in &texs {
+                    add_texture(&mut st, t);
+                }
+                if st.example_txd.is_none() && !texs.is_empty() {
+                    st.example_txd = Some(e.name.clone());
+                    st.example = texs.into_iter().take(5).collect();
+                }
+            }
+            Err(msg) => {
+                st.txds_failed += 1;
+                st.first_error.get_or_insert_with(|| format!("{}: {msg}", e.name));
+            }
+        }
+    }
+    Ok(st)
+}
+
+pub fn report_lines(st: &TxdStats, seconds: f32) -> Vec<String> {
+    let mut l = vec![format!(
+        "TEXTURAS (MUESTRA {} DE {} TXD, {:.1} S): LEIDOS {} FALLOS {}",
+        st.txds_read + st.txds_failed, st.txds_total, seconds, st.txds_read, st.txds_failed
+    )];
+    if let Some(e) = &st.first_error {
+        l.push(format!("PRIMER ERROR: {e}"));
+    }
+    if st.textures == 0 {
+        return l;
+    }
+    let mut fm: Vec<(&String, &usize)> = st.formats.iter().collect();
+    fm.sort_by(|a, b| b.1.cmp(a.1));
+    let fm: Vec<String> = fm.iter().take(6).map(|(k, v)| format!("{k} {v}")).collect();
+    l.push(format!("{} TEXTURAS. FORMATOS: {}", st.textures, fm.join(", ")));
+    l.push(format!(
+        "MAYOR: {}X{}  MIPS MEDIOS: {:.1}  DATOS DE LA MUESTRA: {:.1} MB{}",
+        st.max_w,
+        st.max_h,
+        st.mip_sum as f32 / st.textures as f32,
+        st.data_bytes as f32 / 1_048_576.0,
+        if st.inconsistent > 0 { format!("  (DUDOSAS: {})", st.inconsistent) } else { String::new() }
+    ));
+    let read = st.txds_read.max(1) as f32;
+    l.push(format!(
+        "ESTIMACION TODOS LOS TXD DE GTA3.IMG: {:.0} MB (SOLO ARCHIVO, SIN CONTAR RELLENO)",
+        st.data_bytes as f32 / 1_048_576.0 * st.txds_total as f32 / read
+    ));
+    if let Some(name) = &st.example_txd {
+        l.push(format!("EJEMPLO {name}:"));
+        for t in &st.example {
+            l.push(format!("  {} {}X{} {} MIPS {}", t.name, t.width, t.height, t.format_name(), t.mip_levels));
+        }
+    }
+    l
+}
+
+/// Informe completo sobre la carpeta del juego; pensado para ejecutarse en un hilo de fondo.
+pub fn txd_report(game_dir: &Path, sample: usize) -> Vec<String> {
+    let Some(path) = find_ci(game_dir, "models/gta3.img") else {
+        return vec!["TEXTURAS: NO SE ENCONTRO MODELS/GTA3.IMG".into()];
+    };
+    let t0 = Instant::now();
+    match sample_txds(&path, sample) {
+        Ok(st) => report_lines(&st, t0.elapsed().as_secs_f32()),
+        Err(e) => vec![format!("TEXTURAS: ERROR {e}")],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::txd::test_util::{dxt1, txd};
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    /// IMG sintético con TXD sintéticos (no son datos del juego).
+    fn fake_img(txds: &[Vec<u8>], extra_non_txd: usize) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gtasa-assets-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        fs::create_dir_all(dir.join("models")).unwrap();
+        let count = txds.len() + extra_non_txd;
+        let dir_sectors = (8 + 32 * count as u64).div_ceil(2048);
+        let mut payload = Vec::new();
+        let mut entries: Vec<(String, u32, u16)> = Vec::new();
+        let mut next = dir_sectors as u32;
+        for (i, t) in txds.iter().enumerate() {
+            let sectors = (t.len() as u32).div_ceil(2048).max(1);
+            let mut padded = t.clone();
+            padded.resize(sectors as usize * 2048, 0);
+            payload.extend(padded);
+            entries.push((format!("t{i}.txd"), next, sectors as u16));
+            next += sectors;
+        }
+        for i in 0..extra_non_txd {
+            payload.extend(vec![0u8; 2048]);
+            entries.push((format!("m{i}.dff"), next, 1));
+            next += 1;
+        }
+        let mut file = Vec::new();
+        file.extend_from_slice(b"VER2");
+        file.extend_from_slice(&(count as u32).to_le_bytes());
+        for (name, off, size) in &entries {
+            file.extend_from_slice(&off.to_le_bytes());
+            file.extend_from_slice(&size.to_le_bytes());
+            file.extend_from_slice(&0u16.to_le_bytes());
+            let mut n = [0u8; 24];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            file.extend_from_slice(&n);
+        }
+        file.resize(dir_sectors as usize * 2048, 0);
+        file.extend(payload);
+        fs::write(dir.join("models/gta3.img"), file).unwrap();
+        dir
+    }
+
+    #[test]
+    fn samples_txds_from_img_and_counts_textures() {
+        let a = txd(&[dxt1("a1", 64, 64, 3), dxt1("a2", 32, 32, 1)]);
+        let b = txd(&[dxt1("b1", 128, 64, 2)]);
+        let dir = fake_img(&[a, b], 3);
+        let st = sample_txds(&dir.join("models/gta3.img"), 10).unwrap();
+        assert_eq!((st.txds_total, st.txds_read, st.txds_failed), (2, 2, 0));
+        assert_eq!(st.textures, 3);
+        assert_eq!(st.formats.get("DXT1"), Some(&3));
+        assert_eq!((st.max_w, st.max_h), (128, 64));
+        assert_eq!(st.example_txd.as_deref(), Some("t0.txd"));
+        let lines = report_lines(&st, 0.1).join("\n");
+        assert!(lines.contains("3 TEXTURAS"), "{lines}");
+        assert!(lines.contains("DXT1 3"));
+    }
+
+    #[test]
+    fn corrupt_txd_counts_as_failure_with_message() {
+        let good = txd(&[dxt1("a", 16, 16, 1)]);
+        let dir = fake_img(&[good, vec![0xFFu8; 100]], 0);
+        let st = sample_txds(&dir.join("models/gta3.img"), 10).unwrap();
+        assert_eq!((st.txds_read, st.txds_failed), (1, 1));
+        assert!(st.first_error.as_deref().unwrap().contains("t1.txd"));
+    }
+
+    #[test]
+    fn sampling_respects_limit_and_missing_img_is_reported() {
+        let txds: Vec<Vec<u8>> = (0..20).map(|i| txd(&[dxt1(&format!("x{i}"), 16, 16, 1)])).collect();
+        let dir = fake_img(&txds, 0);
+        let st = sample_txds(&dir.join("models/gta3.img"), 5).unwrap();
+        assert_eq!(st.txds_total, 20);
+        assert_eq!(st.txds_read, 5);
+        let lines = txd_report(Path::new("/no/existe"), 5);
+        assert!(lines[0].contains("NO SE ENCONTRO"));
+    }
+}

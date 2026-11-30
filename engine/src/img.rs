@@ -6,7 +6,7 @@
 //! no carga el contenido de los recursos.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 
 pub const SECTOR_SIZE: u64 = 2048;
 pub const MAGIC: &[u8; 4] = b"VER2";
@@ -96,6 +96,14 @@ pub fn read_directory<R: Read>(r: &mut R) -> Result<Vec<ImgEntry>, ImgError> {
         });
     }
     Ok(entries)
+}
+
+/// Lee los bytes de una entrada (el tamaño del IMG está redondeado a sectores de 2048 B).
+pub fn read_entry<R: Read + Seek>(r: &mut R, e: &ImgEntry) -> io::Result<Vec<u8>> {
+    r.seek(SeekFrom::Start(e.offset))?;
+    let mut buf = vec![0u8; e.size as usize];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 #[cfg(test)]

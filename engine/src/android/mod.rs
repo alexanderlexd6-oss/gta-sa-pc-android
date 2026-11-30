@@ -8,11 +8,11 @@ mod gpu;
 mod handoff;
 mod logfile;
 
-use crate::game;
+use crate::{assets, game};
 use crate::screen::{self, ScreenInput};
 use gpu::Gpu;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -23,6 +23,9 @@ use winit::window::{Window, WindowId};
 struct App {
     android: AndroidApp,
     opened_settings: bool,
+    /// Pantalla base (sin el informe de texturas) y canal por el que llega el informe de texturas.
+    base: Option<(Vec<String>, [u8; 3])>,
+    textures_rx: Option<mpsc::Receiver<Vec<String>>>,
     // El orden importa: la GPU (superficie) debe soltarse antes que la ventana.
     gpu: Option<Gpu>,
     window: Option<Arc<Window>>,
@@ -71,8 +74,26 @@ impl App {
             all_files_access: access,
             gpu: gpu_line.as_deref(),
         });
+
+        // Informe de texturas en segundo plano (puede tardar varios segundos en leer cientos de TXD).
+        self.textures_rx = None;
+        let mut shown = lines.clone();
+        if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
+            shown.push(String::new());
+            shown.push("ANALIZANDO TEXTURAS...".into());
+            let (tx, rx) = mpsc::channel();
+            let dir = r.dir.clone();
+            std::thread::spawn(move || {
+                let lines = assets::txd_report(&dir, 300);
+                logfile::line(&lines.join("\n"));
+                let _ = tx.send(lines);
+            });
+            self.textures_rx = Some(rx);
+        }
+        self.base = Some((lines, bg));
+
         if let Some(g) = self.gpu.as_mut() {
-            g.set_screen_text(lines, bg);
+            g.set_screen_text(shown, bg);
         }
         if let Some(w) = &self.window {
             w.request_redraw();
@@ -118,6 +139,17 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if let (Some(rx), Some((base, bg))) = (&self.textures_rx, &self.base) {
+                    if let Ok(extra) = rx.try_recv() {
+                        let mut all = base.clone();
+                        all.push(String::new());
+                        all.extend(extra);
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.set_screen_text(all, *bg);
+                        }
+                        self.textures_rx = None;
+                    }
+                }
                 if let Some(g) = self.gpu.as_mut() {
                     if let Err(e) = g.render() {
                         logfile::line(&format!("Error al dibujar: {e}"));
@@ -145,7 +177,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

@@ -3,11 +3,13 @@
 //! Estado actual: ventana Android + wgpu (Vulkan con respaldo OpenGL ES), lectura de la carpeta del juego
 //! y análisis de los .img. NO renderiza el juego todavía.
 
+pub mod assets;
 pub mod game;
 pub mod img;
 pub mod paths;
 pub mod screen;
 pub mod text;
+pub mod txd;
 
 #[cfg(target_os = "android")]
 mod android;
