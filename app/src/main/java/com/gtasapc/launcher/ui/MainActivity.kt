@@ -10,6 +10,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
@@ -19,6 +20,7 @@ import com.gtasapc.launcher.databinding.ActivityMainBinding
 import com.gtasapc.launcher.diagnostics.AppLog
 import com.gtasapc.launcher.diagnostics.DiagnosticReport
 import com.gtasapc.launcher.engine.EngineRegistry
+import com.gtasapc.launcher.engine.EngineStore
 import com.gtasapc.launcher.engine.LaunchCoordinator
 import com.gtasapc.launcher.engine.LaunchOutcome
 import com.gtasapc.launcher.engine.Preflight
@@ -28,6 +30,7 @@ import com.gtasapc.launcher.storage.GameFolderStore
 import com.gtasapc.launcher.storage.ImportLocation
 import com.gtasapc.launcher.storage.SafGameFs
 import com.gtasapc.launcher.storage.SelectedFolder
+import com.gtasapc.launcher.storage.UriPathResolver
 import com.gtasapc.launcher.verify.GameRootFinder
 import com.gtasapc.launcher.verify.GameVerifier
 import com.gtasapc.launcher.verify.VerificationReport
@@ -47,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private val store by lazy { GameFolderStore(this) }
     private val resolver by lazy { GameAccessResolver(this, store) }
 
+    private val engineStore by lazy { EngineStore(this) }
     private var lastReport: VerificationReport? = null
     private var importJob: Job? = null
     private var busy = false
@@ -64,6 +68,7 @@ class MainActivity : AppCompatActivity() {
         b.btnVerify.setOnClickListener { runVerification() }
         b.btnPermission.setOnClickListener { requestAllFilesAccess() }
         b.btnImport.setOnClickListener { toggleImport() }
+        b.btnEngine.setOnClickListener { showEnginePicker() }
         b.btnConfig.setOnClickListener { startActivity(Intent(this, ConfigActivity::class.java)) }
         b.btnLog.setOnClickListener { showLog() }
         b.btnDiagnostics.setOnClickListener { shareDiagnostics() }
@@ -205,7 +210,7 @@ class MainActivity : AppCompatActivity() {
                 is Preflight.Ready -> {
                     lastReport = pre.report
                     val text = when (val out = coordinator.start(this@MainActivity, pre)) {
-                        is LaunchOutcome.HandedOff -> "Control entregado a '${out.engineName}'. (Esto no garantiza que el juego arranque; revisa el registro.)"
+                        is LaunchOutcome.HandedOff -> "Abierta '${out.engineName}'. Si te pide la carpeta del juego, usa: ${gamePathHint() ?: "(elige la carpeta)"}"
                         is LaunchOutcome.Failed -> "Fallo al iniciar: ${out.reason}"
                     }
                     refreshStatus()
@@ -213,6 +218,35 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- app de motor
+
+    @Suppress("DEPRECATION")
+    private fun showEnginePicker() {
+        val pm = packageManager
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = pm.queryIntentActivities(query, 0)
+            .filter { it.activityInfo.packageName != packageName }
+            .map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+        val labels = (listOf("(ninguna)") + apps.map { "${it.second}\n${it.first}" }).toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("App que hará de motor")
+            .setItems(labels) { _, which ->
+                engineStore.chosenPackage = if (which == 0) null else apps[which - 1].first
+                AppLog.i("UI", "App de motor elegida: ${engineStore.chosenPackage}")
+                refreshStatus()
+            }
+            .show()
+    }
+
+    /** Ruta real de la carpeta del juego, para escribirla en la app del motor si la pide. */
+    private fun gamePathHint(): String? {
+        val folder = store.load() ?: return null
+        val base = UriPathResolver.treeUriToPath(folder.treeUri) ?: return null
+        return if (folder.rootSubPath.isEmpty()) base else "$base/${folder.rootSubPath}"
     }
 
     // ---------------------------------------------------------------- diagnóstico
@@ -250,6 +284,7 @@ class MainActivity : AppCompatActivity() {
         b.tvStatus.text = buildString {
             appendLine("Carpeta: " + (folder?.let { "${it.displayName}  (subcarpeta: '${it.rootSubPath}')" } ?: "no seleccionada"))
             appendLine("Acceso: " + (access?.let { "${it.mode}" + (it.path?.let { p -> "  $p" } ?: "") } ?: "-"))
+            appendLine("Ruta para indicar al motor: " + (gamePathHint() ?: "-"))
             appendLine("Acceso a todos los archivos: " + if (resolver.hasAllFilesAccess()) "concedido" else "no concedido")
             val imported = ImportLocation.dir(this@MainActivity)
             appendLine("Copia importada: " + if (ImportLocation.isComplete(imported)) "completa ($imported)" else "no")
@@ -264,7 +299,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setBusy(value: Boolean, keepImportEnabled: Boolean = false) {
         busy = value
-        listOf(b.btnSelect, b.btnVerify, b.btnPermission, b.btnConfig, b.btnLaunch, b.btnDiagnostics, b.btnLog)
+        listOf(b.btnSelect, b.btnVerify, b.btnPermission, b.btnEngine, b.btnConfig, b.btnLaunch, b.btnDiagnostics, b.btnLog)
             .forEach { it.isEnabled = !value }
         b.btnImport.isEnabled = !value || keepImportEnabled
     }

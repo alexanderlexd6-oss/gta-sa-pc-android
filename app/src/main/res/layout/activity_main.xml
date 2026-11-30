@@ -47,6 +47,7 @@
             <Button android:id="@+id/btnVerify" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_verify" />
             <Button android:id="@+id/btnPermission" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_all_files" />
             <Button android:id="@+id/btnImport" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_import" />
+            <Button android:id="@+id/btnEngine" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_engine" />
             <Button android:id="@+id/btnConfig" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_config" />
             <Button android:id="@+id/btnLog" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_log" />
             <Button android:id="@+id/btnDiagnostics" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_diagnostics" />

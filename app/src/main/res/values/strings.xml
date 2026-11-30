@@ -6,6 +6,7 @@
     <string name="btn_all_files">Permiso de acceso a archivos</string>
     <string name="btn_import">Importar a almacenamiento de la app</string>
     <string name="btn_cancel_import">Cancelar importación</string>
+    <string name="btn_engine">Elegir app del motor</string>
     <string name="btn_config">Configuración técnica y controles</string>
     <string name="btn_diagnostics">Compartir diagnóstico</string>
     <string name="btn_log">Ver registro</string>

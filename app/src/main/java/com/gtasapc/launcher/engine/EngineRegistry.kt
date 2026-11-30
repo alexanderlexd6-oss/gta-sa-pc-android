@@ -11,5 +11,6 @@ object EngineRegistry {
         inProcess.addIfAbsent(engine)
     }
 
-    fun discover(context: Context): List<GameEngine> = inProcess.toList() + ExternalIntentEngine.discover(context)
+    fun discover(context: Context): List<GameEngine> =
+        listOfNotNull<GameEngine>(ChosenAppEngine.create(context)) + inProcess.toList() + ExternalIntentEngine.discover(context)
 }

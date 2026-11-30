@@ -7,6 +7,11 @@
 
     <!-- Android 11+: visibilidad de paquetes para descubrir motores externos instalados. -->
     <queries>
+        <!-- Para listar las apps instaladas que se pueden abrir y elegir una como motor -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="com.gtasapc.engine.LAUNCH" />
             <category android:name="com.gtasapc.engine.ENGINE" />
