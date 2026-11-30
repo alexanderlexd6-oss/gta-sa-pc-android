@@ -1,0 +1,580 @@
+{
+  "schema": 1,
+  "title": "GTA San Andreas (PC) - estructura de instalación esperada",
+  "notes": "Lista basada en la estructura conocida de una instalación de PC; NO se ha validado contra una copia real. Ajusta niveles (REQUIRED/RECOMMENDED/OPTIONAL) y tamaños mínimos aquí sin tocar el código. 'paths' son alternativas: basta con que exista una. La comparación ignora mayúsculas.",
+  "entries": [
+    {
+      "id": "exe",
+      "paths": [
+        "gta_sa.exe"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Ejecutable original. Solo se usa para identificar la versión; no se ejecuta.",
+      "minSizeBytes": 1000000,
+      "hashContent": true
+    },
+    {
+      "id": "data_gta_dat",
+      "paths": [
+        "data/gta.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Lista principal de carga del mundo",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_default_dat",
+      "paths": [
+        "data/default.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Carga por defecto",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_handling_cfg",
+      "paths": [
+        "data/handling.cfg"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Manejo de vehículos",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_vehicles_ide",
+      "paths": [
+        "data/vehicles.ide"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Definición de vehículos",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_peds_ide",
+      "paths": [
+        "data/peds.ide"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Definición de peatones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_object_dat",
+      "paths": [
+        "data/object.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Propiedades de objetos",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_weapon_dat",
+      "paths": [
+        "data/weapon.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Armas",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_timecyc_dat",
+      "paths": [
+        "data/timecyc.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Ciclo de tiempo/clima",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_carcols_dat",
+      "paths": [
+        "data/carcols.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Colores de vehículos",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_pedstats_dat",
+      "paths": [
+        "data/pedstats.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Estadísticas de peatones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_surface_dat",
+      "paths": [
+        "data/surface.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Superficies",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_popcycle_dat",
+      "paths": [
+        "data/popcycle.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Ciclo de población",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_fonts_dat",
+      "paths": [
+        "data/fonts.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Fuentes",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_animgrp_dat",
+      "paths": [
+        "data/animgrp.dat"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Grupos de animación",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_melee_dat",
+      "paths": [
+        "data/melee.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_water_dat",
+      "paths": [
+        "data/water.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_ar_stats_dat",
+      "paths": [
+        "data/ar_stats.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_cargrp_dat",
+      "paths": [
+        "data/cargrp.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_pedgrp_dat",
+      "paths": [
+        "data/pedgrp.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_procobj_dat",
+      "paths": [
+        "data/procobj.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_particle_cfg",
+      "paths": [
+        "data/particle.cfg"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_carmods_dat",
+      "paths": [
+        "data/carmods.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_furnitur_dat",
+      "paths": [
+        "data/furnitur.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_info_zon",
+      "paths": [
+        "data/info.zon"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_map_zon",
+      "paths": [
+        "data/map.zon"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Datos del juego",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_script_main",
+      "paths": [
+        "data/script/main.scm"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Script principal",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_script_img",
+      "paths": [
+        "data/script/script.img"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Scripts de misiones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "data_paths",
+      "paths": [
+        "data/paths"
+      ],
+      "kind": "DIR",
+      "level": "REQUIRED",
+      "description": "Nodos de rutas de tráfico/peatones",
+      "minChildren": 10
+    },
+    {
+      "id": "data_maps",
+      "paths": [
+        "data/maps"
+      ],
+      "kind": "DIR",
+      "level": "REQUIRED",
+      "description": "Definiciones del mapa (IPL/IDE)",
+      "minChildren": 10
+    },
+    {
+      "id": "models_gta3",
+      "paths": [
+        "models/gta3.img"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Archivo principal de modelos y texturas",
+      "minSizeBytes": 50000000
+    },
+    {
+      "id": "models_gta_int",
+      "paths": [
+        "models/gta_int.img"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Interiores",
+      "minSizeBytes": 1000000
+    },
+    {
+      "id": "models_player",
+      "paths": [
+        "models/player.img"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Modelos del jugador",
+      "minSizeBytes": 1000000
+    },
+    {
+      "id": "models_cutscene",
+      "paths": [
+        "models/cutscene.img"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Escenas",
+      "minSizeBytes": 1000000
+    },
+    {
+      "id": "models_generic_txd",
+      "paths": [
+        "models/generic.txd"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Texturas base",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_fonts_txd",
+      "paths": [
+        "models/fonts.txd"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Texturas base",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_particle_txd",
+      "paths": [
+        "models/particle.txd"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Texturas base",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_hud_txd",
+      "paths": [
+        "models/hud.txd"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Texturas base",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_effects_fxp",
+      "paths": [
+        "models/effects.fxp"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Efectos / botones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_effectsPC_txd",
+      "paths": [
+        "models/effectsPC.txd"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Efectos / botones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_pcbtns_txd",
+      "paths": [
+        "models/pcbtns.txd"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Efectos / botones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "models_coll",
+      "paths": [
+        "models/coll"
+      ],
+      "kind": "DIR",
+      "level": "RECOMMENDED",
+      "description": "Colisiones",
+      "minChildren": 3
+    },
+    {
+      "id": "models_grass",
+      "paths": [
+        "models/grass"
+      ],
+      "kind": "DIR",
+      "level": "RECOMMENDED",
+      "description": "Hierba"
+    },
+    {
+      "id": "anim_anim",
+      "paths": [
+        "anim/anim.img"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Animaciones",
+      "minSizeBytes": 1000000
+    },
+    {
+      "id": "anim_ped",
+      "paths": [
+        "anim/ped.ifp"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Animaciones de peatones",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "anim_cuts",
+      "paths": [
+        "anim/cuts.img"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Animaciones de escenas",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "audio_config",
+      "paths": [
+        "audio/CONFIG"
+      ],
+      "kind": "DIR",
+      "level": "REQUIRED",
+      "description": "Configuración de audio",
+      "minChildren": 3
+    },
+    {
+      "id": "audio_sfx",
+      "paths": [
+        "audio/SFX"
+      ],
+      "kind": "DIR",
+      "level": "REQUIRED",
+      "description": "Bancos de efectos de sonido",
+      "minChildren": 5
+    },
+    {
+      "id": "audio_streams",
+      "paths": [
+        "audio/streams"
+      ],
+      "kind": "DIR",
+      "level": "REQUIRED",
+      "description": "Emisoras y ambiente",
+      "minChildren": 5
+    },
+    {
+      "id": "audio_cfg_banklkup_dat",
+      "paths": [
+        "audio/CONFIG/BankLkup.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Tablas de audio",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "audio_cfg_bankslot_dat",
+      "paths": [
+        "audio/CONFIG/BankSlot.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Tablas de audio",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "audio_cfg_eventvol_dat",
+      "paths": [
+        "audio/CONFIG/EventVol.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Tablas de audio",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "audio_cfg_pakfiles_dat",
+      "paths": [
+        "audio/CONFIG/PakFiles.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Tablas de audio",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "audio_cfg_traklkup_dat",
+      "paths": [
+        "audio/CONFIG/TrakLkup.dat"
+      ],
+      "kind": "FILE",
+      "level": "RECOMMENDED",
+      "description": "Tablas de audio",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "text",
+      "paths": [
+        "text/american.gxt",
+        "text/english.gxt",
+        "text/french.gxt",
+        "text/german.gxt",
+        "text/italian.gxt",
+        "text/spanish.gxt"
+      ],
+      "kind": "FILE",
+      "level": "REQUIRED",
+      "description": "Textos del juego (basta un idioma)",
+      "minSizeBytes": 1
+    },
+    {
+      "id": "movie_titles",
+      "paths": [
+        "movies/GTAtitles.mpg"
+      ],
+      "kind": "FILE",
+      "level": "OPTIONAL",
+      "description": "Vídeo de título"
+    },
+    {
+      "id": "movie_logo",
+      "paths": [
+        "movies/Logo.mpg"
+      ],
+      "kind": "FILE",
+      "level": "OPTIONAL",
+      "description": "Vídeo de logo"
+    }
+  ]
+}

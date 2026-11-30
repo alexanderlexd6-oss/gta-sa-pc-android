@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Layout funcional mínimo, sin diseño. Se sustituirá. Los ids son el "contrato" con MainActivity. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:textIsSelectable="true"
+            android:textSize="12sp" />
+    </ScrollView>
+
+    <TextView
+        android:id="@+id/tvProgress"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:visibility="gone" />
+
+    <ProgressBar
+        android:id="@+id/progressBar"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:max="1000"
+        android:visibility="gone" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <Button android:id="@+id/btnSelect" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_select_folder" />
+            <Button android:id="@+id/btnVerify" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_verify" />
+            <Button android:id="@+id/btnPermission" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_all_files" />
+            <Button android:id="@+id/btnImport" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_import" />
+            <Button android:id="@+id/btnConfig" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_config" />
+            <Button android:id="@+id/btnLog" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_log" />
+            <Button android:id="@+id/btnDiagnostics" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_diagnostics" />
+            <Button android:id="@+id/btnLaunch" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="@string/btn_launch" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

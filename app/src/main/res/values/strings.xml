@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GTA SA PC Android</string>
+    <string name="btn_select_folder">Seleccionar carpeta del juego</string>
+    <string name="btn_verify">Verificar archivos</string>
+    <string name="btn_all_files">Permiso de acceso a archivos</string>
+    <string name="btn_import">Importar a almacenamiento de la app</string>
+    <string name="btn_cancel_import">Cancelar importación</string>
+    <string name="btn_config">Configuración técnica y controles</string>
+    <string name="btn_diagnostics">Compartir diagnóstico</string>
+    <string name="btn_log">Ver registro</string>
+    <string name="btn_launch">Iniciar</string>
+    <string name="btn_save">Guardar</string>
+    <string name="btn_defaults">Restaurar valores por defecto</string>
+</resources>
