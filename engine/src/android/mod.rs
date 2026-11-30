@@ -10,6 +10,7 @@ mod logfile;
 
 use crate::game::{self, GameReport, Status};
 use gpu::Gpu;
+use std::path::PathBuf;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -95,9 +96,24 @@ fn startup(app: &AndroidApp) -> wgpu::Color {
     if let Some(cfg) = handoff::config_json(app) {
         logfile::line(&format!("Configuración recibida del launcher: {cfg}"));
     }
-    match handoff::game_dir(app) {
+    // Carpeta que entrega el launcher; se recuerda para poder abrir el motor luego desde su propio icono.
+    let remembered = app.internal_data_path().map(|p| p.join("last_game_dir.txt"));
+    let from_launcher = handoff::game_dir(app);
+    if let (Some(dir), Some(file)) = (&from_launcher, &remembered) {
+        let _ = std::fs::write(file, dir.to_string_lossy().as_bytes());
+    }
+    let dir = from_launcher.or_else(|| {
+        let saved = std::fs::read_to_string(remembered.as_ref()?).ok()?;
+        let saved = saved.trim();
+        if saved.is_empty() {
+            return None;
+        }
+        logfile::line("Sin datos del launcher: se usa la última carpeta recordada.");
+        Some(PathBuf::from(saved))
+    });
+    match dir {
         None => {
-            logfile::line("El launcher no indicó la carpeta del juego (abre el motor desde el launcher).");
+            logfile::line("No hay carpeta del juego: abre el motor una vez desde el launcher (Iniciar).");
             GRAY
         }
         Some(dir) => {
