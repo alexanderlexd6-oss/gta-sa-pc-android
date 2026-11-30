@@ -62,10 +62,8 @@ object GameManifest {
         dir("data/maps"),
 
         // Texturas y colisiones generales
-        file("models/generic.txd", Severity.RECOMMENDED),
         file("models/fonts.txd", Severity.RECOMMENDED),
         file("models/particle.txd", Severity.RECOMMENDED),
-        file("models/pedprops.txd", Severity.RECOMMENDED),
         dir("models/coll"),
 
         // Audio, textos y vídeo

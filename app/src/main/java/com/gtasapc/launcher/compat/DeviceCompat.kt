@@ -71,7 +71,7 @@ object DeviceCompat {
         if (info.sdkInt == 30) {
             out += CompatIssue(
                 CompatSeverity.INFO, "ANDROID_11_STORAGE",
-                "Android 11: el selector de carpetas no permite elegir la raíz del almacenamiento ni Download ni Android/data. " +
+                "Android 11: el selector de carpetas no permite elegir la raíz del almacenamiento, la carpeta Download en sí ni Android/data (sí sus subcarpetas). " +
                     "Coloca el juego en una carpeta propia (p. ej. /sdcard/GTASA)."
             )
         }

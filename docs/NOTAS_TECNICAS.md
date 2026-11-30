@@ -9,7 +9,7 @@
   Vulkan 1.1 — la prueba unitaria `DeviceCompatTest` usa ese perfil. **Los valores reales los dará el diagnóstico del móvil**
   (botón *Compartir diagnóstico*); no se han medido en un dispositivo.
 - Almacenamiento en Android 11 (scoped storage):
-  - SAF: `ACTION_OPEN_DOCUMENT_TREE` no deja elegir raíz de almacenamiento, `Download` ni `Android/data`.
+  - SAF: `ACTION_OPEN_DOCUMENT_TREE` no deja elegir la raíz del almacenamiento, la carpeta `Download` en sí ni `Android/data`; las subcarpetas (p. ej. `Download/MiJuego`) sí.
   - `MANAGE_EXTERNAL_STORAGE` es opcional y solo habilita rutas reales. Es un permiso que Google Play restringe; para
     uso personal/sideload no hay problema.
   - `Android/data/<paquete>/files` (donde importa el launcher) no es legible por otras apps en Android 11.
@@ -72,3 +72,10 @@ Los valores por defecto según RAM (≤4,6 GB: escala 70 %, 30 FPS, distancia 50
   (es reanudable: se omiten los archivos ya copiados). Un servicio en primer plano sería la mejora natural.
 - `Iniciar` verifica de nuevo todo el árbol por SAF (unos segundos).
 - Sin firma de release: solo APK debug.
+
+## Copias verificadas en dispositivo real
+
+- Motorola One Fusion, Android 11: copia limpia con `gta_sa.exe` de 14 383 616 bytes,
+  SHA-256 `a559aa772fd136379155efa71f00c47aad34bbfeae6196b0fe1047d0645cbd26`. Pasa la verificación sin fallos críticos.
+  (Se retiraron del manifiesto `models/generic.txd` y `models/pedprops.txd`: no existen en esa copia, eran suposiciones mías.)
+- Dispositivo: RAM 3708 MB, OpenGL ES 3.2, Vulkan 1.1, ARM64, acceso directo por ruta disponible.
