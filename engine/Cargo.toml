@@ -1,0 +1,21 @@
+[package]
+name = "gtasa_engine"
+version = "0.1.0"
+edition = "2021"
+description = "Motor nativo de GTA San Andreas (PC) para Android - esqueleto"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[target.'cfg(target_os = "android")'.dependencies]
+log = "0.4"
+android_logger = "0.14"
+winit = { version = "0.30", features = ["android-native-activity"] }
+wgpu = "22.1"
+pollster = "0.3"
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
