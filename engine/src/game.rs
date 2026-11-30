@@ -75,6 +75,38 @@ impl GameReport {
     }
 }
 
+/// Busca una carpeta que contenga `gta_sa.exe` bajo `root`, hasta `max_depth` niveles y `max_listings`
+/// directorios listados (para no tardar). Ignora carpetas ocultas y `Android`.
+pub fn find_game_dir(root: &Path, max_depth: usize, max_listings: usize) -> Option<PathBuf> {
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut listings = 0;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if find_ci(&dir, "gta_sa.exe").map(|p| p.is_file()).unwrap_or(false) {
+            return Some(dir);
+        }
+        if depth >= max_depth || listings >= max_listings {
+            continue;
+        }
+        listings += 1;
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut subdirs: Vec<PathBuf> = rd
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                !n.starts_with('.') && !n.eq_ignore_ascii_case("android")
+            })
+            .map(|e| e.path())
+            .collect();
+        subdirs.sort();
+        for d in subdirs {
+            queue.push_back((d, depth + 1));
+        }
+    }
+    None
+}
+
 /// Archivos .img que el motor necesitará leer; el primero es el imprescindible.
 pub const IMAGES: [&str; 4] = ["models/gta3.img", "models/gta_int.img", "models/player.img", "anim/anim.img"];
 
@@ -226,6 +258,16 @@ mod tests {
         let r = analyze(&d);
         assert_eq!(r.status, Status::Incomplete);
         assert!(r.problems.iter().any(|p| p.contains("VER2")));
+    }
+
+    #[test]
+    fn find_game_dir_locates_nested_install_and_skips_android_dir() {
+        let root = temp_dir();
+        write(&root, "Android/data/otra/gta_sa.exe", &[1]);
+        assert_eq!(find_game_dir(&root, 2, 100), None);
+        write(&root, "Download/Mi Juego/GTA_SA.EXE", &[1]);
+        assert_eq!(find_game_dir(&root, 2, 100), Some(root.join("Download/Mi Juego")));
+        assert_eq!(find_game_dir(&root, 1, 100), None, "fuera de la profundidad");
     }
 
     #[test]

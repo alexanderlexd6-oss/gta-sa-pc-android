@@ -13,8 +13,16 @@ Hace:
 - Escribe un registro en `/storage/emulated/0/GTASA-engine-logs/engine.log`.
 
 **No hace todavía:** no carga ni dibuja ningún modelo, textura ni mapa; no hay jugabilidad, audio ni controles.
-La pantalla es solo un color de estado: **gris** = no vino ruta del launcher · **amarillo** = falta el permiso de
-"acceso a todos los archivos" para esta app · **rojo** = faltan archivos o están dañados · **verde** = datos base legibles.
+
+## Pantalla de estado
+
+El motor muestra **texto en pantalla** (GPU usada, permiso de archivos, carpeta, nº de entradas de cada `.img`, problemas)
+sobre un fondo de color: **verde** = datos base legibles · **rojo** = faltan archivos o están dañados ·
+**amarillo** = falta el permiso de archivos · **gris** = no se encontró el juego.
+
+La carpeta del juego se busca por orden: la que pasa el launcher → la última que se leyó bien (recordada) → búsqueda en
+`/storage/emulated/0` hasta 2 niveles. Si falta el permiso "acceso a todos los archivos", el propio motor **abre Ajustes**
+para concederlo y se actualiza al volver. Así también funciona abriéndolo desde su icono.
 
 ## Compilar
 
@@ -23,14 +31,14 @@ El workflow `.github/workflows/engine-build.yml` hace todo en GitHub: tests, `ca
 
 ## Usar con el launcher
 
-1. Instala el APK del motor y concédele **Ajustes → Apps → GTA SA Engine → Acceso a todos los archivos**.
+1. Instala el APK del motor y ábrelo: si le falta el permiso de archivos, te lleva a Ajustes para concederlo.
 2. En el launcher, **Elegir app del motor → (ninguna)** (si no, tiene prioridad la app que elegiste, p. ej. SanAndreasUnity).
 3. **Iniciar**. El launcher detecta este motor por su contrato y le pasa carpeta y configuración.
 
 ## Estado de verificación
 
-Probado localmente: lector IMG, análisis de carpeta, conversión de URIs (16 pruebas).
-**Sin compilar aún:** la capa Android (`src/android/`, winit + wgpu + JNI); la primera ejecución del CI dirá si compila.
+Probado localmente (28 pruebas): lector IMG, análisis y búsqueda de carpeta, conversión de URIs, texto en pantalla y contenido de la pantalla de estado.
+La capa Android (`src/android/`) compiló en el CI y arrancó en un Motorola One Fusion; la pantalla de texto y el pedido de permiso (JNI) son nuevos y aún sin probar en el móvil.
 
 ## Ruta hacia el juego (resumen)
 

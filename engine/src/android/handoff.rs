@@ -55,3 +55,50 @@ pub fn game_dir(app: &AndroidApp) -> Option<PathBuf> {
     let sub = intent_string(app, "getStringExtra", Some(EXTRA_ROOT_SUBPATH)).unwrap_or_default();
     Some(if sub.is_empty() { PathBuf::from(base) } else { PathBuf::from(base).join(sub) })
 }
+
+/// ¿Tiene esta app el permiso "acceso a todos los archivos"? (Environment.isExternalStorageManager)
+pub fn has_all_files_access(app: &AndroidApp) -> Option<bool> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut _) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let cls = env.find_class("android/os/Environment").ok()?;
+    let granted = match env.call_static_method(cls, "isExternalStorageManager", "()Z", &[]) {
+        Ok(v) => v.z().ok()?,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    Some(granted)
+}
+
+/// Abre la pantalla de Ajustes donde se concede "acceso a todos los archivos" a esta app.
+pub fn open_all_files_settings(app: &AndroidApp) -> bool {
+    fn go(app: &AndroidApp) -> Option<()> {
+        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut _) }.ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as *mut _) };
+
+        let pkg = env.new_string("package:com.gtasapc.engine").ok()?;
+        let uri_cls = env.find_class("android/net/Uri").ok()?;
+        let uri = env
+            .call_static_method(uri_cls, "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&pkg)])
+            .ok()?
+            .l()
+            .ok()?;
+
+        let action = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION").ok()?;
+        let intent_cls = env.find_class("android/content/Intent").ok()?;
+        let intent = env
+            .new_object(intent_cls, "(Ljava/lang/String;Landroid/net/Uri;)V", &[JValue::Object(&action), JValue::Object(&uri)])
+            .ok()?;
+
+        match env.call_method(&activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)]) {
+            Ok(_) => Some(()),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+    go(app).is_some()
+}

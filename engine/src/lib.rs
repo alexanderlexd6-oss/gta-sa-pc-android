@@ -6,6 +6,8 @@
 pub mod game;
 pub mod img;
 pub mod paths;
+pub mod screen;
+pub mod text;
 
 #[cfg(target_os = "android")]
 mod android;
