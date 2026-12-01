@@ -66,11 +66,22 @@ pub fn downscale(img: &mut Image, max_dim: u32) {
         let mut out = vec![0u8; nw * nh * 4];
         for y in 0..nh {
             for x in 0..nw {
-                for c in 0..4 {
-                    let at = |xx: usize, yy: usize| img.rgba[(yy * w + xx) * 4 + c] as u32;
-                    let sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
-                    out[(y * nw + x) * 4 + c] = (sum / 4) as u8;
+                let px = |xx: usize, yy: usize| {
+                    let i = (yy * w + xx) * 4;
+                    [img.rgba[i] as u32, img.rgba[i + 1] as u32, img.rgba[i + 2] as u32, img.rgba[i + 3] as u32]
+                };
+                let p = [px(2 * x, 2 * y), px(2 * x + 1, 2 * y), px(2 * x, 2 * y + 1), px(2 * x + 1, 2 * y + 1)];
+                let alpha_sum: u32 = p.iter().map(|q| q[3]).sum();
+                let o = (y * nw + x) * 4;
+                for c in 0..3 {
+                    // El color se pondera por la opacidad: los píxeles transparentes (negros) no ensucian a los visibles.
+                    out[o + c] = if alpha_sum > 0 {
+                        (p.iter().map(|q| q[c] * q[3]).sum::<u32>() / alpha_sum) as u8
+                    } else {
+                        (p.iter().map(|q| q[c]).sum::<u32>() / 4) as u8
+                    };
                 }
+                out[o + 3] = (alpha_sum / 4) as u8;
             }
         }
         img.rgba = out;
@@ -273,5 +284,15 @@ mod tests {
         b.scene.instances.push(MapInstance { model: m, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0] });
         let d = b.scene.describe();
         assert!(d.contains("1 INSTANCIAS, 1 MODELOS (0 FALLAN), 1 TEXTURAS (0 MB), 1 TRI"), "{d}");
+    }
+
+    #[test]
+    fn downscale_does_not_darken_opaque_pixels_with_transparent_black_neighbours() {
+        let mut im = img("leaf", 2, 2, 0);
+        // Un píxel verde opaco y tres transparentes negros.
+        im.rgba[0..4].copy_from_slice(&[0, 200, 0, 255]);
+        downscale(&mut im, 1);
+        assert_eq!(&im.rgba[0..3], &[0, 200, 0]);
+        assert_eq!(im.rgba[3], 63);
     }
 }

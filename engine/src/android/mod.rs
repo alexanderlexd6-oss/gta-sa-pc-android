@@ -52,8 +52,8 @@ struct TouchState {
 
 /// Punto del mapa que se carga: Grove Street, Los Santos.
 const MAP_CENTER: [f32; 2] = [2495.0, -1665.0];
-const MAP_RADIUS: f32 = 150.0;
-const MAP_MAX_INSTANCES: usize = 1500;
+const MAP_RADIUS: f32 = 450.0;
+const MAP_MAX_INSTANCES: usize = 6000;
 /// Velocidad de vuelo con el stick al máximo (metros por segundo).
 const FLY_SPEED: f32 = 40.0;
 
