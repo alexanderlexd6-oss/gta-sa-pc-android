@@ -2,6 +2,8 @@
 //! Los límites son los "downlevel" para que corra en GPUs modestas.
 //! Además dibuja una pantalla de estado: una textura RGBA (texto hecho por CPU) a pantalla completa.
 
+use crate::camera::Camera;
+use crate::mapscene::MapScene;
 use crate::math;
 use crate::text;
 use crate::viewer::ShowModel;
@@ -75,6 +77,32 @@ struct GpuMesh {
     _buffers: Vec<wgpu::Buffer>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Report,
+    Model,
+    Map,
+}
+
+struct GpuMapModel {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    batches: Vec<DrawBatch>,
+}
+
+struct GpuMap {
+    models: Vec<GpuMapModel>,
+    /// (modelo, matriz de colocación) ya ordenados por modelo.
+    instances: Vec<(usize, math::Mat4)>,
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    _textures: Vec<wgpu::Texture>,
+    _buffers: Vec<wgpu::Buffer>,
+}
+
+/// Separación entre las matrices de cada instancia en el búfer uniforme (offset dinámico; 256 vale en cualquier GPU).
+const INSTANCE_STRIDE: u64 = 256;
+
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
@@ -108,6 +136,7 @@ pub struct Gpu {
     mesh_pipeline: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     mesh_sampler: wgpu::Sampler,
+    frame_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     depth_view: wgpu::TextureView,
@@ -115,8 +144,11 @@ pub struct Gpu {
     /// Si el visor 3D no pudo inicializarse (error de validación de wgpu), el motivo.
     pub mesh_error: Option<String>,
     caption: Vec<String>,
+    map_caption: Vec<String>,
     caption_overlay: Option<Overlay>,
-    show_model: bool,
+    map: Option<GpuMap>,
+    pub mode: ViewMode,
+    pub camera: Camera,
     start: Instant,
     pub backend: String,
     pub adapter_desc: String,
@@ -230,7 +262,7 @@ impl Gpu {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) },
                 count: None,
             }],
         });
@@ -317,7 +349,10 @@ impl Gpu {
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("frame-bg"),
             layout: &frame_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &frame_buffer, offset: 0, size: wgpu::BufferSize::new(64) }),
+            }],
         });
         let depth_view = make_depth(&device, config.width, config.height);
         let mesh_error = pollster::block_on(device.pop_error_scope()).map(|e| e.to_string());
@@ -332,8 +367,12 @@ impl Gpu {
             depth_view,
             mesh: None,
             caption: Vec::new(),
+            map_caption: Vec::new(),
             caption_overlay: None,
-            show_model: false,
+            map: None,
+            mode: ViewMode::Report,
+            camera: Camera::new([0.0, 0.0, 50.0], 0.0, 0.0),
+            frame_layout,
             start: Instant::now(),
             bc_supported,
             surface,
@@ -393,8 +432,9 @@ impl Gpu {
             let rgba = text::render(lines, w, h, *bg, crate::screen::TEXT_FG);
             self.overlay = Some(self.make_overlay(&rgba, "status-text"));
         }
-        if !self.caption.is_empty() {
-            let rgba = text::render_overlay(&self.caption, w, h, crate::screen::TEXT_FG, 3);
+        let caption = if self.mode == ViewMode::Map { &self.map_caption } else { &self.caption };
+        if !caption.is_empty() {
+            let rgba = text::render_overlay(caption, w, h, crate::screen::TEXT_FG, 3);
             self.caption_overlay = Some(self.make_overlay(&rgba, "caption-text"));
         }
     }
@@ -408,7 +448,9 @@ impl Gpu {
         self.upload_model(m);
         if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
             self.mesh = None;
-            self.show_model = false;
+            if self.mode == ViewMode::Model {
+                self.mode = ViewMode::Report;
+            }
             self.mesh_error = Some(e.to_string());
             return;
         }
@@ -495,12 +537,145 @@ impl Gpu {
         self.mesh.is_some()
     }
 
-    /// Alterna entre el informe y el modelo 3D. Devuelve true si ahora se muestra el modelo.
-    pub fn toggle_model(&mut self) -> bool {
-        if self.mesh.is_some() {
-            self.show_model = !self.show_model;
+    pub fn has_map(&self) -> bool {
+        self.map.is_some()
+    }
+
+    /// Pasa a la siguiente vista disponible: informe -> modelo -> mapa -> informe.
+    pub fn cycle_mode(&mut self) -> ViewMode {
+        let order = [ViewMode::Report, ViewMode::Model, ViewMode::Map];
+        let mut i = order.iter().position(|m| *m == self.mode).unwrap_or(0);
+        for _ in 0..order.len() {
+            i = (i + 1) % order.len();
+            let ok = match order[i] {
+                ViewMode::Report => true,
+                ViewMode::Model => self.mesh.is_some(),
+                ViewMode::Map => self.map.is_some(),
+            };
+            if ok {
+                self.mode = order[i];
+                break;
+            }
         }
-        self.show_model
+        self.rebuild_overlay();
+        self.mode
+    }
+
+    /// Texto que se ve sobre el mapa (se actualiza cada segundo con los FPS).
+    pub fn set_map_caption(&mut self, lines: Vec<String>) {
+        self.map_caption = lines;
+        if self.mode == ViewMode::Map {
+            self.rebuild_overlay();
+        }
+    }
+
+    /// Sube el trozo de mapa a la GPU: búferes por modelo, una textura por imagen compartida y un
+    /// búfer uniforme con una matriz por instancia (offset dinámico).
+    pub fn set_map(&mut self, scene: &MapScene) {
+        if self.mesh_error.is_some() {
+            return;
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let map = self.upload_map(scene);
+        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
+            self.mesh_error = Some(e.to_string());
+            return;
+        }
+        self.map = Some(map);
+        self.camera = Camera::new([scene.center[0] - 30.0, scene.center[1], scene.center[2] + 25.0], 0.0, -0.2);
+    }
+
+    fn upload_map(&self, scene: &MapScene) -> GpuMap {
+        let make_tex = |w: u32, h: u32, rgba: &[u8]| {
+            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("map-texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                rgba,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                size,
+            );
+            tex
+        };
+        let mut textures = Vec::new();
+        let mut views = Vec::new();
+        for im in &scene.images {
+            let t = make_tex(im.width, im.height, &im.rgba);
+            views.push(t.create_view(&wgpu::TextureViewDescriptor::default()));
+            textures.push(t);
+        }
+        let white = make_tex(1, 1, &[255, 255, 255, 255]);
+        let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
+        textures.push(white);
+
+        let mut buffers = Vec::new();
+        let mut models = Vec::new();
+        for m in &scene.models {
+            let mut vbytes = Vec::with_capacity(m.vertices.len() * 24);
+            for v in &m.vertices {
+                vbytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
+                vbytes.extend_from_slice(&v.color);
+            }
+            let ibytes: Vec<u8> = m.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("map-vertices"),
+                contents: &vbytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("map-indices"),
+                contents: &ibytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let mut batches = Vec::new();
+            for b in &m.batches {
+                let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
+                let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("map-material-color"),
+                    contents: &color,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let view = b.image.and_then(|i| views.get(i)).unwrap_or(&white_view);
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("map-material-bg"),
+                    layout: &self.material_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+                        wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                    ],
+                });
+                buffers.push(ubuf);
+                batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
+            }
+            models.push(GpuMapModel { vertices, indices, batches });
+        }
+
+        let instances: Vec<(usize, math::Mat4)> = scene.instances.iter().map(|i| (i.model, math::placement(i.pos, i.rot))).collect();
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("map-instances"),
+            size: (instances.len().max(1) as u64) * INSTANCE_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("map-frame-bg"),
+            layout: &self.frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: wgpu::BufferSize::new(64) }),
+            }],
+        });
+        GpuMap { models, instances, uniform, bind_group, _textures: textures, _buffers: buffers }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -527,7 +702,54 @@ impl Gpu {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
-        let draw_model = self.show_model && self.mesh.is_some();
+        let draw_model = self.mode == ViewMode::Model && self.mesh.is_some();
+        let draw_map = self.mode == ViewMode::Map && self.map.is_some();
+        if draw_map {
+            if let Some(map) = &self.map {
+                let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+                let vp = math::mul(&math::perspective(0.9, aspect, 0.5, 900.0), &self.camera.view());
+                let mut bytes = vec![0u8; map.instances.len().max(1) * INSTANCE_STRIDE as usize];
+                for (k, (_, m)) in map.instances.iter().enumerate() {
+                    let mvp = math::mul(&vp, m);
+                    let at = k * INSTANCE_STRIDE as usize;
+                    bytes[at..at + 64].copy_from_slice(&f32_bytes(&math::to_array(&mvp)));
+                }
+                self.queue.write_buffer(&map.uniform, 0, &bytes);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("map-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.45, g: 0.65, b: 0.9, a: 1.0 }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.mesh_pipeline);
+                let mut current = usize::MAX;
+                for (k, (mi, _)) in map.instances.iter().enumerate() {
+                    let model = &map.models[*mi];
+                    if *mi != current {
+                        pass.set_vertex_buffer(0, model.vertices.slice(..));
+                        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        current = *mi;
+                    }
+                    pass.set_bind_group(0, &map.bind_group, &[(k as u64 * INSTANCE_STRIDE) as u32]);
+                    for b in &model.batches {
+                        pass.set_bind_group(1, &b.bind_group, &[]);
+                        pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                    }
+                }
+            }
+        }
         if draw_model {
             if let Some(m) = &self.mesh {
                 let t = self.start.elapsed().as_secs_f32();
@@ -559,7 +781,7 @@ impl Gpu {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(&self.mesh_pipeline);
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_bind_group(0, &self.frame_bind_group, &[0]);
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                 for b in &m.batches {
@@ -569,8 +791,9 @@ impl Gpu {
             }
         }
         {
-            let overlay = if draw_model { self.caption_overlay.as_ref() } else { self.overlay.as_ref() };
-            let load = if draw_model { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+            let drew_3d = draw_model || draw_map;
+            let overlay = if drew_3d { self.caption_overlay.as_ref() } else { self.overlay.as_ref() };
+            let load = if drew_3d { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("overlay-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

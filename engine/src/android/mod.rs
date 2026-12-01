@@ -8,9 +8,11 @@ mod gpu;
 mod handoff;
 mod logfile;
 
-use crate::{assets, game, viewer};
+use crate::{assets, game, mapscene, viewer};
 use crate::screen::{self, ScreenInput};
-use gpu::Gpu;
+use gpu::{Gpu, ViewMode};
+use std::collections::HashMap;
+use std::time::Instant;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use winit::application::ApplicationHandler;
@@ -29,10 +31,31 @@ struct App {
     /// Modelo de muestra preparado en segundo plano, y las líneas extra (informe, aviso del modelo) que se ven bajo la pantalla base.
     model_rx: Option<mpsc::Receiver<Result<viewer::ShowModel, String>>>,
     extra: Vec<String>,
+    map_rx: Option<mpsc::Receiver<Result<mapscene::MapScene, String>>>,
+    /// Descripción del trozo de mapa cargado (para el texto sobre la escena, junto a los FPS).
+    map_info: String,
+    /// Dedos apoyados en la pantalla (modo mapa): izquierda = mover, derecha = mirar.
+    touches: HashMap<u64, TouchState>,
+    last_frame: Instant,
+    fps_since: Instant,
+    fps_frames: u32,
     // El orden importa: la GPU (superficie) debe soltarse antes que la ventana.
     gpu: Option<Gpu>,
     window: Option<Arc<Window>>,
 }
+
+struct TouchState {
+    start: (f32, f32),
+    last: (f32, f32),
+    left: bool,
+}
+
+/// Punto del mapa que se carga: Grove Street, Los Santos.
+const MAP_CENTER: [f32; 2] = [2495.0, -1665.0];
+const MAP_RADIUS: f32 = 150.0;
+const MAP_MAX_INSTANCES: usize = 1500;
+/// Velocidad de vuelo con el stick al máximo (metros por segundo).
+const FLY_SPEED: f32 = 40.0;
 
 impl App {
     /// Recalcula qué mostrar. Se llama en cada `resumed`, así al volver de Ajustes se actualiza solo.
@@ -84,6 +107,7 @@ impl App {
         // Informe de texturas en segundo plano (puede tardar varios segundos en leer cientos de TXD).
         self.textures_rx = None;
         self.model_rx = None;
+        self.map_rx = None;
         self.extra.clear();
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
@@ -91,6 +115,7 @@ impl App {
             shown.push("ANALIZANDO TEXTURAS Y MODELOS...".into());
             let (tx, rx) = mpsc::channel();
             let (mtx, mrx) = mpsc::channel();
+            let (ptx, prx) = mpsc::channel();
             let dir = r.dir.clone();
             std::thread::spawn(move || {
                 let lines = assets::full_report(&dir, 300);
@@ -103,9 +128,17 @@ impl App {
                     Err(e) => logfile::line(&format!("Modelo de muestra: {e}")),
                 }
                 let _ = mtx.send(model);
+                let t1 = std::time::Instant::now();
+                let scene = mapscene::load_map_scene(&dir, MAP_CENTER, MAP_RADIUS, MAP_MAX_INSTANCES);
+                match &scene {
+                    Ok(sc) => logfile::line(&format!("Mapa: {} ({:.1} s)", sc.describe(), t1.elapsed().as_secs_f32())),
+                    Err(e) => logfile::line(&format!("Mapa 3D: {e}")),
+                }
+                let _ = ptx.send(scene);
             });
             self.textures_rx = Some(rx);
             self.model_rx = Some(mrx);
+            self.map_rx = Some(prx);
         }
         self.base = Some((lines, bg));
 
@@ -129,6 +162,63 @@ impl App {
         }
     }
 
+    /// Recoge el trozo de mapa cuando está listo (después del modelo, para que las líneas salgan en orden).
+    fn poll_map(&mut self) {
+        if self.textures_rx.is_some() || self.model_rx.is_some() {
+            return;
+        }
+        let got = self.map_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        let Some(res) = got else { return };
+        self.map_rx = None;
+        match res {
+            Ok(scene) => {
+                self.map_info = scene.describe();
+                self.extra.push(format!("MAPA 3D: {}", self.map_info));
+                self.extra.push("EN EL MAPA: IZQUIERDA = MOVER, DERECHA = MIRAR, ESQUINA SUPERIOR IZQUIERDA = CAMBIAR VISTA".into());
+                if let Some(g) = self.gpu.as_mut() {
+                    g.set_map(&scene);
+                    if let Some(e) = &g.mesh_error {
+                        logfile::line(&format!("Visor 3D no disponible: {e}"));
+                        self.extra.pop();
+                        self.extra.pop();
+                        self.extra.push(format!("VISOR 3D NO DISPONIBLE: {e}"));
+                    }
+                }
+            }
+            Err(e) => self.extra.push(format!("MAPA 3D: NO SE PUDO PREPARAR ({e})")),
+        }
+        self.show_extra();
+    }
+
+    /// Mueve la cámara con los dedos y actualiza los FPS. Se llama en cada fotograma.
+    fn update_frame(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.fps_frames += 1;
+        let Some(g) = self.gpu.as_mut() else { return };
+        if g.mode == ViewMode::Map {
+            let (mut fwd, mut side) = (0.0f32, 0.0f32);
+            for t in self.touches.values().filter(|t| t.left) {
+                fwd = (-(t.last.1 - t.start.1) / 120.0).clamp(-1.0, 1.0);
+                side = ((t.last.0 - t.start.0) / 120.0).clamp(-1.0, 1.0);
+            }
+            if fwd != 0.0 || side != 0.0 {
+                g.camera.advance(fwd, side, FLY_SPEED * dt);
+            }
+        }
+        let secs = now.duration_since(self.fps_since).as_secs_f32();
+        if secs >= 1.0 {
+            let fps = self.fps_frames as f32 / secs;
+            self.fps_frames = 0;
+            self.fps_since = now;
+            if g.mode == ViewMode::Map {
+                let p = g.camera.pos;
+                g.set_map_caption(vec![format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}", fps, p[0], p[1], p[2]), self.map_info.clone()]);
+            }
+        }
+    }
+
     /// Recoge lo que han terminado los hilos de fondo (informe de recursos y modelo de muestra).
     fn poll_background(&mut self) {
         if let Some(rx) = &self.textures_rx {
@@ -147,9 +237,9 @@ impl App {
                 match res {
                     Ok(m) => {
                         let mut caption = m.describe();
-                        caption.push("TOCA LA PANTALLA PARA VOLVER AL INFORME".into());
+                        caption.push("TOCA PARA CAMBIAR DE VISTA".into());
                         self.extra.extend(m.describe());
-                        self.extra.push("TOCA LA PANTALLA PARA VER EL MODELO EN 3D".into());
+                        self.extra.push("TOCA LA PANTALLA PARA CAMBIAR DE VISTA (INFORME, MODELO, MAPA)".into());
                         if let Some(g) = self.gpu.as_mut() {
                             g.set_model(&m, caption);
                             if let Some(e) = &g.mesh_error {
@@ -164,6 +254,7 @@ impl App {
                 self.show_extra();
             }
         }
+        self.poll_map();
     }
 }
 
@@ -199,10 +290,33 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Touch(t) if t.phase == TouchPhase::Started => {
-                if let Some(g) = self.gpu.as_mut() {
-                    let now_model = g.toggle_model();
-                    logfile::line(if now_model { "Vista: modelo 3D" } else { "Vista: informe" });
+            WindowEvent::Touch(t) => {
+                let (w, _h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
+                let (x, y) = (t.location.x as f32, t.location.y as f32);
+                match t.phase {
+                    TouchPhase::Started => {
+                        if let Some(g) = self.gpu.as_mut() {
+                            let in_corner = x < 160.0 && y < 160.0;
+                            if g.mode != ViewMode::Map || in_corner {
+                                let m = g.cycle_mode();
+                                logfile::line(&format!("Vista: {m:?}"));
+                                self.touches.clear();
+                            } else {
+                                self.touches.insert(t.id, TouchState { start: (x, y), last: (x, y), left: x < w / 2.0 });
+                            }
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        if let (Some(ts), Some(g)) = (self.touches.get_mut(&t.id), self.gpu.as_mut()) {
+                            if !ts.left {
+                                g.camera.look(-(x - ts.last.0) * 0.005, -(y - ts.last.1) * 0.005);
+                            }
+                            ts.last = (x, y);
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.touches.remove(&t.id);
+                    }
                 }
             }
             WindowEvent::Resized(size) => {
@@ -212,6 +326,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.poll_background();
+                self.update_frame();
                 if let Some(g) = self.gpu.as_mut() {
                     if let Err(e) = g.render() {
                         logfile::line(&format!("Error al dibujar: {e}"));
@@ -239,7 +354,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), map_rx: None, map_info: String::new(), touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

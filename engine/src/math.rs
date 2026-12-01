@@ -38,6 +38,24 @@ pub fn rotation_z(angle: f32) -> Mat4 {
     m
 }
 
+/// Matriz de rotación de un cuaternión (x, y, z, w) ya normalizado.
+pub fn from_quat(q: [f32; 4]) -> Mat4 {
+    let [x, y, z, w] = q;
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w), 0.0],
+        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w), 0.0],
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y), 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Matriz de colocación de un objeto del mapa: traslación x rotación. En los IPL de San Andreas el
+/// cuaternión viene invertido (conjugado), por eso se niegan x, y, z.
+pub fn placement(pos: [f32; 3], ipl_quat: [f32; 4]) -> Mat4 {
+    let r = from_quat([-ipl_quat[0], -ipl_quat[1], -ipl_quat[2], ipl_quat[3]]);
+    mul(&translation(pos[0], pos[1], pos[2]), &r)
+}
+
 pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fovy * 0.5).tan();
     let mut m = [[0.0f32; 4]; 4];
@@ -128,5 +146,16 @@ mod tests {
         assert!(near[2] / near[3] < far[2] / far[3]);
         let right = transform(&vp, [1.0, 0.0, 0.0, 1.0]);
         assert!(right[0] / right[3] > 0.0);
+    }
+
+    #[test]
+    fn quaternion_rotation_and_ipl_placement() {
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let r = from_quat([0.0, 0.0, s, s]); // 90 grados sobre Z
+        assert!(close(transform(&r, [1.0, 0.0, 0.0, 1.0]), [0.0, 1.0, 0.0, 1.0]));
+        assert!(close(transform(&from_quat([0.0, 0.0, 0.0, 1.0]), [1.0, 2.0, 3.0, 1.0]), [1.0, 2.0, 3.0, 1.0]));
+        // El IPL guarda el conjugado: el mismo cuaternión da el giro contrario.
+        let p = placement([10.0, 20.0, 30.0], [0.0, 0.0, s, s]);
+        assert!(close(transform(&p, [1.0, 0.0, 0.0, 1.0]), [10.0, 19.0, 30.0, 1.0]));
     }
 }

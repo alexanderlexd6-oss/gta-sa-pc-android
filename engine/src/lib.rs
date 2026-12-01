@@ -4,9 +4,11 @@
 //! y análisis de los .img. NO renderiza el juego todavía.
 
 pub mod assets;
+pub mod camera;
 pub mod dff;
 pub mod game;
 pub mod img;
+pub mod mapscene;
 pub mod math;
 pub mod paths;
 pub mod pixels;
