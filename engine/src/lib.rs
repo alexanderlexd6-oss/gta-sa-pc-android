@@ -7,10 +7,13 @@ pub mod assets;
 pub mod dff;
 pub mod game;
 pub mod img;
+pub mod math;
 pub mod paths;
+pub mod pixels;
 pub mod screen;
 pub mod text;
 pub mod txd;
+pub mod viewer;
 
 #[cfg(target_os = "android")]
 mod android;

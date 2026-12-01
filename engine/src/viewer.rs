@@ -1,0 +1,278 @@
+//! Prepara un modelo del juego para dibujarlo: geometría agrupada por material, texturas decodificadas a
+//! RGBA8 y encuadre (centro y radio). Es código puro (sin GPU) para poder probarlo en cualquier máquina.
+//!
+//! Limitaciones conscientes de este primer paso: se dibuja UNA geometría (la de más triángulos), sin las
+//! transformaciones de los frames (el modelo completo con ruedas, puertas, etc. vendrá después).
+
+use crate::dff::{self, Dff};
+use crate::game::find_ci;
+use crate::img;
+use crate::txd;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+const MAX_IMAGES: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [u8; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch {
+    pub first_index: u32,
+    pub index_count: u32,
+    /// Índice en `ShowModel::images`; `None` = sin textura (se dibuja con el color del material).
+    pub image: Option<usize>,
+    pub color: [u8; 4],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShowModel {
+    pub name: String,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub batches: Vec<Batch>,
+    pub images: Vec<Image>,
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// Texturas pedidas por los materiales que no se encontraron o no se pudieron decodificar.
+    pub missing: Vec<String>,
+}
+
+impl ShowModel {
+    pub fn describe(&self) -> Vec<String> {
+        let mut l = vec![format!(
+            "MODELO {}: {} VERT, {} TRI, {} MATERIALES, {} TEXTURAS",
+            self.name,
+            self.vertices.len(),
+            self.indices.len() / 3,
+            self.batches.len(),
+            self.images.len()
+        )];
+        if !self.missing.is_empty() {
+            l.push(format!("SIN TEXTURA: {}", self.missing.join(" ")));
+        }
+        l
+    }
+}
+
+/// Construye el modelo a dibujar. `txds` son los diccionarios donde buscar texturas, por orden.
+pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, String> {
+    // Geometría con más triángulos entre las usadas por algún átomo (o, si no hay átomos, entre todas).
+    let used: Vec<usize> = d.atomics.iter().map(|a| a.geometry as usize).filter(|&g| g < d.geometries.len()).collect();
+    let pool: Vec<usize> = if used.is_empty() { (0..d.geometries.len()).collect() } else { used };
+    let gi = pool.iter().copied().max_by_key(|&i| d.geometries[i].triangles.len()).ok_or("el modelo no tiene geometrias")?;
+    let g = &d.geometries[gi];
+    if g.positions.is_empty() || g.triangles.is_empty() {
+        return Err("la geometria esta vacia".into());
+    }
+
+    let uv = g.uvs.first();
+    let vertices: Vec<Vertex> = g
+        .positions
+        .iter()
+        .enumerate()
+        .map(|(i, &pos)| Vertex {
+            pos,
+            uv: uv.and_then(|u| u.get(i)).copied().unwrap_or([0.0, 0.0]),
+            color: g.colors.get(i).copied().unwrap_or([255, 255, 255, 255]),
+        })
+        .collect();
+
+    // Un lote por material, con sus triángulos contiguos en el búfer de índices.
+    let nmat = g.materials.len().max(1);
+    let mut per_mat: Vec<Vec<u32>> = vec![Vec::new(); nmat];
+    for (t, &m) in g.triangles.iter().zip(&g.tri_material) {
+        let m = m as usize;
+        if m >= nmat || t.iter().any(|&i| i as usize >= vertices.len()) {
+            continue;
+        }
+        per_mat[m].extend(t.iter().map(|&i| i as u32));
+    }
+
+    let mut images: Vec<Image> = Vec::new();
+    let mut by_name: HashMap<String, Option<usize>> = HashMap::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut indices = Vec::new();
+    let mut batches = Vec::new();
+    for (m, tris) in per_mat.iter().enumerate() {
+        if tris.is_empty() {
+            continue;
+        }
+        let mat = g.materials.get(m);
+        let color = mat.map(|x| x.color).unwrap_or([255, 255, 255, 255]);
+        let image = match mat.and_then(|x| x.texture.as_ref()) {
+            None => None,
+            Some(tex) => {
+                let key = tex.to_ascii_lowercase();
+                if let Some(found) = by_name.get(&key) {
+                    *found
+                } else {
+                    let mut got = None;
+                    if images.len() < MAX_IMAGES {
+                        for t in txds {
+                            if let Ok(Some(px)) = txd::decode_texture(t, tex) {
+                                images.push(Image { name: tex.clone(), width: px.width, height: px.height, rgba: px.rgba });
+                                got = Some(images.len() - 1);
+                                break;
+                            }
+                        }
+                    }
+                    if got.is_none() {
+                        missing.push(tex.clone());
+                    }
+                    by_name.insert(key, got);
+                    got
+                }
+            }
+        };
+        batches.push(Batch { first_index: indices.len() as u32, index_count: tris.len() as u32, image, color });
+        indices.extend_from_slice(tris);
+    }
+    if indices.is_empty() {
+        return Err("ningun triangulo valido".into());
+    }
+
+    // Encuadre a partir de las posiciones (más fiable que la esfera guardada en el archivo).
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for v in &vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let radius = vertices
+        .iter()
+        .map(|v| {
+            let d = [v.pos[0] - center[0], v.pos[1] - center[1], v.pos[2] - center[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .fold(0.0f32, f32::max)
+        .max(0.01);
+
+    Ok(ShowModel { name: name.to_string(), vertices, indices, batches, images, center, radius, missing })
+}
+
+fn stem(name: &str) -> String {
+    name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Busca en gta3.img un modelo con TXD del mismo nombre (p. ej. los vehículos), con texturas que se
+/// puedan decodificar, y lo prepara para dibujar. Pensado para un hilo de fondo.
+pub fn load_showcase(game_dir: &Path) -> Result<ShowModel, String> {
+    let img_path = find_ci(game_dir, "models/gta3.img").ok_or("no se encontro models/gta3.img")?;
+    let mut r = BufReader::new(File::open(&img_path).map_err(|e| e.to_string())?);
+    let entries = img::read_directory(&mut r).map_err(|e| e.to_string())?;
+
+    let txd_by_stem: HashMap<String, &img::ImgEntry> =
+        entries.iter().filter(|e| e.extension().as_deref() == Some("txd")).map(|e| (stem(&e.name), e)).collect();
+    // TXD genérico de vehículos (fuera del IMG): lo usan muchos materiales ("vehiclegeneric256", etc.).
+    let generic = find_ci(game_dir, "models/generic/vehicle.txd").and_then(|p| std::fs::read(p).ok());
+
+    let mut tried = 0;
+    let mut last_err = String::from("ningun modelo candidato");
+    for e in entries.iter().filter(|e| e.extension().as_deref() == Some("dff") && e.size < 4 * 1024 * 1024) {
+        let Some(te) = txd_by_stem.get(&stem(&e.name)) else { continue };
+        if te.size > 16 * 1024 * 1024 {
+            continue;
+        }
+        tried += 1;
+        if tried > 400 {
+            break;
+        }
+        let dff_bytes = img::read_entry(&mut r, e).map_err(|x| x.to_string())?;
+        let Ok(d) = dff::parse_dff(&dff_bytes) else { continue };
+        let tris = d.geometries.iter().map(|g| g.triangles.len()).max().unwrap_or(0);
+        if !(300..=30_000).contains(&tris) {
+            continue;
+        }
+        let txd_bytes = img::read_entry(&mut r, te).map_err(|x| x.to_string())?;
+        let mut sources: Vec<&[u8]> = vec![&txd_bytes];
+        if let Some(g) = &generic {
+            sources.push(g);
+        }
+        match build_model(&e.name, &d, &sources) {
+            Ok(m) if !m.images.is_empty() => return Ok(m),
+            Ok(_) => last_err = format!("{}: ninguna textura se pudo decodificar", e.name),
+            Err(x) => last_err = format!("{}: {x}", e.name),
+        }
+    }
+    Err(format!("no se encontro un modelo con texturas ({last_err})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dff::test_util::{clump, geometry};
+    use crate::txd::test_util::{dxt1, txd as make_txd};
+
+    fn model_dff() -> Dff {
+        let verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 4.0]];
+        let g = geometry(&verts, &[(0, 1, 2, 1), (0, 2, 3, 0), (1, 2, 3, 1)], &[Some("a"), Some("b")]);
+        dff::parse_dff(&clump(&[g])).unwrap()
+    }
+
+    #[test]
+    fn groups_triangles_by_material_and_attaches_textures() {
+        let t = make_txd(&[dxt1("A", 8, 8, 1), dxt1("b", 4, 4, 1)]);
+        let m = build_model("x.dff", &model_dff(), &[&t]).unwrap();
+        assert_eq!(m.vertices.len(), 4);
+        assert_eq!(m.indices.len(), 9);
+        assert_eq!(m.batches.len(), 2);
+        assert_eq!((m.batches[0].first_index, m.batches[0].index_count), (0, 3)); // material 0: 1 triángulo
+        assert_eq!((m.batches[1].first_index, m.batches[1].index_count), (3, 6)); // material 1: 2 triángulos
+        assert_eq!(m.images.len(), 2);
+        assert_eq!((m.images[0].width, m.images[0].height, m.images[0].rgba.len()), (8, 8, 8 * 8 * 4));
+        assert!(m.missing.is_empty());
+        assert!(m.batches.iter().all(|b| b.image.is_some()));
+    }
+
+    #[test]
+    fn missing_texture_is_reported_and_batch_is_untextured() {
+        let t = make_txd(&[dxt1("a", 8, 8, 1)]);
+        let m = build_model("x.dff", &model_dff(), &[&t]).unwrap();
+        assert_eq!(m.missing, vec!["b".to_string()]);
+        assert!(m.batches[0].image.is_some());
+        assert!(m.batches[1].image.is_none());
+        assert!(m.describe().join(" ").contains("SIN TEXTURA: b"));
+    }
+
+    #[test]
+    fn framing_covers_the_whole_model() {
+        let m = build_model("x.dff", &model_dff(), &[]).unwrap();
+        assert_eq!(m.center, [1.0, 1.0, 2.0]);
+        let corner = ((1.0f32).powi(2) + (1.0f32).powi(2) + (2.0f32).powi(2)).sqrt();
+        assert!((m.radius - corner).abs() < 1e-4);
+    }
+
+    #[test]
+    fn invalid_triangles_are_skipped_and_empty_model_is_an_error() {
+        let bad = geometry(&[[0.0; 3], [1.0; 3]], &[(0, 1, 9, 0)], &[None]);
+        let d = dff::parse_dff(&clump(&[bad])).unwrap();
+        assert!(build_model("bad.dff", &d, &[]).is_err());
+    }
+
+    #[test]
+    fn texture_lookup_ignores_case_and_tries_each_source() {
+        let first = make_txd(&[dxt1("zzz", 4, 4, 1)]);
+        let second = make_txd(&[dxt1("B", 4, 4, 1), dxt1("a", 4, 4, 1)]);
+        let m = build_model("x.dff", &model_dff(), &[&first, &second]).unwrap();
+        assert_eq!(m.images.len(), 2);
+        assert!(m.missing.is_empty());
+    }
+}

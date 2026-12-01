@@ -142,10 +142,6 @@ impl<'a> Cur<'a> {
         self.p = end;
         Ok(s)
     }
-    fn u16(&mut self, w: &'static str) -> Result<u16, DffError> {
-        let b = self.take(2, w)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
     fn u32(&mut self, w: &'static str) -> Result<u32, DffError> {
         let b = self.take(4, w)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))

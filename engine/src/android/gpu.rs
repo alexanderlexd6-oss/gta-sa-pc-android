@@ -2,9 +2,40 @@
 //! Los límites son los "downlevel" para que corra en GPUs modestas.
 //! Además dibuja una pantalla de estado: una textura RGBA (texto hecho por CPU) a pantalla completa.
 
+use crate::math;
 use crate::text;
+use crate::viewer::ShowModel;
 use std::sync::Arc;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
 use winit::window::Window;
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+const MESH_SHADER: &str = r#"
+struct FrameU { mvp: mat4x4<f32> };
+@group(0) @binding(0) var<uniform> frame_u: FrameU;
+struct MatU { tint: vec4<f32> };
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+@group(1) @binding(2) var<uniform> matu: MatU;
+struct VIn { @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32> };
+struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+@vertex fn vs_mesh(v: VIn) -> VOut {
+    var o: VOut;
+    o.p = frame_u.mvp * vec4<f32>(v.pos, 1.0);
+    o.uv = v.uv;
+    o.color = v.color;
+    return o;
+}
+@fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
+    if (c.a < 0.1) { discard; }
+    return vec4<f32>(c.rgb, 1.0);
+}
+"#;
+
+const MESH_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4];
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var t: texture_2d<f32>;
@@ -27,6 +58,42 @@ struct Overlay {
     _texture: wgpu::Texture,
 }
 
+struct DrawBatch {
+    first: u32,
+    count: u32,
+    bind_group: wgpu::BindGroup,
+}
+
+struct GpuMesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    batches: Vec<DrawBatch>,
+    center: [f32; 3],
+    radius: f32,
+    // Los recursos de los bind groups deben seguir vivos.
+    _textures: Vec<wgpu::Texture>,
+    _buffers: Vec<wgpu::Buffer>,
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn make_depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -37,8 +104,24 @@ pub struct Gpu {
     sampler: wgpu::Sampler,
     screen_text: Option<(Vec<String>, [u8; 3])>,
     overlay: Option<Overlay>,
+    // Visor 3D
+    mesh_pipeline: wgpu::RenderPipeline,
+    material_layout: wgpu::BindGroupLayout,
+    mesh_sampler: wgpu::Sampler,
+    frame_buffer: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    depth_view: wgpu::TextureView,
+    mesh: Option<GpuMesh>,
+    /// Si el visor 3D no pudo inicializarse (error de validación de wgpu), el motivo.
+    pub mesh_error: Option<String>,
+    caption: Vec<String>,
+    caption_overlay: Option<Overlay>,
+    show_model: bool,
+    start: Instant,
     pub backend: String,
     pub adapter_desc: String,
+    /// Si la GPU acepta texturas DXT/BC directamente (informativo; hoy se decodifican por CPU).
+    pub bc_supported: bool,
 }
 
 impl Gpu {
@@ -122,7 +205,7 @@ impl Gpu {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -138,7 +221,121 @@ impl Gpu {
             ..Default::default()
         });
 
+        // ---- Visor 3D ----
+        let bc_supported = adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        // Un error de validación del visor 3D (shader, pipeline) no debe tumbar la app: se captura y se informa.
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let mesh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mesh-shader"),
+            source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
+        });
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh-layout"),
+            bind_group_layouts: &[&frame_layout, &material_layout],
+            push_constant_ranges: &[],
+        });
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: "vs_mesh",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MESH_ATTRS,
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: "fs_mesh",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let mesh_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame-uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame-bg"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }],
+        });
+        let depth_view = make_depth(&device, config.width, config.height);
+        let mesh_error = pollster::block_on(device.pop_error_scope()).map(|e| e.to_string());
+
         Ok(Self {
+            mesh_error,
+            mesh_pipeline,
+            material_layout,
+            mesh_sampler,
+            frame_buffer,
+            frame_bind_group,
+            depth_view,
+            mesh: None,
+            caption: Vec::new(),
+            caption_overlay: None,
+            show_model: false,
+            start: Instant::now(),
+            bc_supported,
             surface,
             device,
             queue,
@@ -159,13 +356,11 @@ impl Gpu {
         self.rebuild_overlay();
     }
 
-    fn rebuild_overlay(&mut self) {
-        let Some((lines, bg)) = &self.screen_text else { return };
+    fn make_overlay(&self, rgba: &[u8], label: &str) -> Overlay {
         let (w, h) = (self.config.width, self.config.height);
-        let rgba = text::render(lines, w, h, *bg, crate::screen::TEXT_FG);
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("status-text"),
+            label: Some(label),
             size,
             mip_level_count: 1,
             sample_count: 1,
@@ -175,26 +370,137 @@ impl Gpu {
             view_formats: &[],
         });
         self.queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba,
+            wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            rgba,
             wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
             size,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("status-bg"),
+            label: Some(label),
             layout: &self.bind_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        self.overlay = Some(Overlay { bind_group, _texture: texture });
+        Overlay { bind_group, _texture: texture }
+    }
+
+    fn rebuild_overlay(&mut self) {
+        let (w, h) = (self.config.width, self.config.height);
+        if let Some((lines, bg)) = &self.screen_text {
+            let rgba = text::render(lines, w, h, *bg, crate::screen::TEXT_FG);
+            self.overlay = Some(self.make_overlay(&rgba, "status-text"));
+        }
+        if !self.caption.is_empty() {
+            let rgba = text::render_overlay(&self.caption, w, h, crate::screen::TEXT_FG, 3);
+            self.caption_overlay = Some(self.make_overlay(&rgba, "caption-text"));
+        }
+    }
+
+    /// Sube el modelo a la GPU (vértices, índices, una textura por imagen y un bind group por material).
+    pub fn set_model(&mut self, m: &ShowModel, caption: Vec<String>) {
+        if self.mesh_error.is_some() {
+            return;
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        self.upload_model(m);
+        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
+            self.mesh = None;
+            self.show_model = false;
+            self.mesh_error = Some(e.to_string());
+            return;
+        }
+        self.caption = caption;
+        self.rebuild_overlay();
+    }
+
+    fn upload_model(&mut self, m: &ShowModel) {
+        let mut vbytes = Vec::with_capacity(m.vertices.len() * 24);
+        for v in &m.vertices {
+            vbytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
+            vbytes.extend_from_slice(&v.color);
+        }
+        let ibytes: Vec<u8> = m.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model-vertices"),
+            contents: &vbytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model-indices"),
+            contents: &ibytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let mut textures: Vec<wgpu::Texture> = Vec::new();
+        let mut views: Vec<wgpu::TextureView> = Vec::new();
+        let upload = |device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]| {
+            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("model-texture"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                rgba,
+                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+                size,
+            );
+            tex
+        };
+        for img in &m.images {
+            let tex = upload(&self.device, &self.queue, img.width, img.height, &img.rgba);
+            views.push(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            textures.push(tex);
+        }
+        // Textura blanca de 1x1 para materiales sin textura.
+        let white = upload(&self.device, &self.queue, 1, 1, &[255, 255, 255, 255]);
+        let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
+        textures.push(white);
+
+        let mut buffers = Vec::new();
+        let mut batches = Vec::new();
+        for b in &m.batches {
+            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
+            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("material-color"),
+                contents: &color,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let view = b.image.and_then(|i| views.get(i)).unwrap_or(&white_view);
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("material-bg"),
+                layout: &self.material_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                ],
+            });
+            buffers.push(ubuf);
+            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
+        }
+        self.mesh = Some(GpuMesh { vertices, indices, batches, center: m.center, radius: m.radius, _textures: textures, _buffers: buffers });
+    }
+
+    pub fn has_model(&self) -> bool {
+        self.mesh.is_some()
+    }
+
+    /// Alterna entre el informe y el modelo 3D. Devuelve true si ahora se muestra el modelo.
+    pub fn toggle_model(&mut self) -> bool {
+        if self.mesh.is_some() {
+            self.show_model = !self.show_model;
+        }
+        self.show_model
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -204,6 +510,7 @@ impl Gpu {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.depth_view = make_depth(&self.device, width, height);
         self.rebuild_overlay();
     }
 
@@ -219,19 +526,63 @@ impl Gpu {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+
+        let draw_model = self.show_model && self.mesh.is_some();
+        if draw_model {
+            if let Some(m) = &self.mesh {
+                let t = self.start.elapsed().as_secs_f32();
+                let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+                let dist = m.radius * 2.6;
+                let proj = math::perspective(0.8, aspect, dist * 0.05, dist * 8.0);
+                let cam = math::look_at([0.0, -dist, dist * 0.45], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+                let model = math::mul(&math::rotation_z(t * 0.6), &math::translation(-m.center[0], -m.center[1], -m.center[2]));
+                let mvp = math::mul(&math::mul(&proj, &cam), &model);
+                self.queue.write_buffer(&self.frame_buffer, 0, &f32_bytes(&math::to_array(&mvp)));
+            }
+            if let Some(m) = &self.mesh {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("model-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.07, b: 0.12, a: 1.0 }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                for b in &m.batches {
+                    pass.set_bind_group(1, &b.bind_group, &[]);
+                    pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                }
+            }
+        }
         {
+            let overlay = if draw_model { self.caption_overlay.as_ref() } else { self.overlay.as_ref() };
+            let load = if draw_model { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("frame-pass"),
+                label: Some("overlay-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some(o) = &self.overlay {
+            if let Some(o) = overlay {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &o.bind_group, &[]);
                 pass.draw(0..3, 0..1);

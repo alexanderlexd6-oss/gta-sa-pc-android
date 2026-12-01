@@ -99,6 +99,19 @@ pub fn scale_for(height: usize) -> usize {
 
 /// Dibuja `lines` (ajustando líneas largas) sobre un fondo liso. Devuelve RGBA8 de `width*height*4` bytes.
 pub fn render(lines: &[String], width: u32, height: u32, bg: [u8; 3], fg: [u8; 3]) -> Vec<u8> {
+    render_with_max_scale(lines, width, height, bg, fg, usize::MAX)
+}
+
+/// Texto sobre fondo transparente (alfa 0 donde no hay letras), con letra pequeña, para superponer a la escena 3D.
+pub fn render_overlay(lines: &[String], width: u32, height: u32, fg: [u8; 3], max_scale: usize) -> Vec<u8> {
+    let mut px = render_with_max_scale(lines, width, height, [0, 0, 0], fg, max_scale);
+    for p in px.chunks_exact_mut(4) {
+        p[3] = if p[0] == 0 && p[1] == 0 && p[2] == 0 { 0 } else { 255 };
+    }
+    px
+}
+
+pub fn render_with_max_scale(lines: &[String], width: u32, height: u32, bg: [u8; 3], fg: [u8; 3], max_scale: usize) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let mut px = vec![0u8; w * h * 4];
     for p in px.chunks_exact_mut(4) {
@@ -109,7 +122,7 @@ pub fn render(lines: &[String], width: u32, height: u32, bg: [u8; 3], fg: [u8; 3
         return px;
     }
     // Elige la escala más grande con la que todo el texto cabe (mínimo 2 para que siga legible).
-    let mut scale = scale_for(h);
+    let mut scale = scale_for(h).min(max_scale).max(1);
     loop {
         let margin = scale * 4;
         let cols = w.saturating_sub(2 * margin) / (6 * scale);
@@ -245,5 +258,17 @@ mod tests {
                 assert!(r.bytes().all(|b| b == b'0' || b == b'1'), "glifo {c}");
             }
         }
+    }
+
+    #[test]
+    fn overlay_is_transparent_except_for_letters_and_respects_max_scale() {
+        let lines = vec!["HOLA".to_string()];
+        let px = render_overlay(&lines, 200, 100, [255, 255, 255], 2);
+        let opaque = px.chunks_exact(4).filter(|p| p[3] == 255).count();
+        let clear = px.chunks_exact(4).filter(|p| p[3] == 0).count();
+        assert!(opaque > 0 && clear > 0 && opaque + clear == 200 * 100);
+        // Con escala máxima 2 las letras no pueden pasar de 4 caracteres * 6 * 2 de ancho.
+        let max_x = px.chunks_exact(4).enumerate().filter(|(_, p)| p[3] == 255).map(|(i, _)| i % 200).max().unwrap();
+        assert!(max_x < 8 + 4 * 12 + 2, "max_x={max_x}");
     }
 }

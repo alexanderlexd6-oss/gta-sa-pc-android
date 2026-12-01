@@ -164,8 +164,8 @@ fn cstr(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
-/// Lee todas las texturas de un TXD. `data` puede tener relleno al final (como en los IMG).
-pub fn parse_txd(data: &[u8]) -> Result<Vec<TexInfo>, TxdError> {
+/// Devuelve el cuerpo de cada chunk TextureNative de un TXD. `data` puede tener relleno al final.
+fn txd_natives(data: &[u8]) -> Result<Vec<&[u8]>, TxdError> {
     let mut c = Cursor::new(data);
     let top = c.header("cabecera TXD")?;
     if top.ty != CHUNK_TEXDICT {
@@ -187,10 +187,8 @@ pub fn parse_txd(data: &[u8]) -> Result<Vec<TexInfo>, TxdError> {
         let h = body.header("chunk hijo")?;
         let len = (h.size as usize).min(body.remaining());
         let child = body.take(len, "chunk hijo")?;
-        match h.ty {
-            CHUNK_TEXTURE_NATIVE => out.push(parse_texture_native(child)?),
-            CHUNK_EXTENSION => {}
-            _ => {}
+        if h.ty == CHUNK_TEXTURE_NATIVE {
+            out.push(child);
         }
         if out.len() >= declared && h.ty == CHUNK_EXTENSION {
             break;
@@ -199,7 +197,82 @@ pub fn parse_txd(data: &[u8]) -> Result<Vec<TexInfo>, TxdError> {
     Ok(out)
 }
 
-fn parse_texture_native(body: &[u8]) -> Result<TexInfo, TxdError> {
+/// Lee los metadatos de todas las texturas de un TXD.
+pub fn parse_txd(data: &[u8]) -> Result<Vec<TexInfo>, TxdError> {
+    txd_natives(data)?.into_iter().map(|c| parse_texture_native(c).map(|n| n.0)).collect()
+}
+
+/// Textura decodificada a RGBA8 (solo el mip de máxima resolución).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Busca la textura `name` (sin distinguir mayúsculas) en el TXD y la decodifica a RGBA8.
+/// `Ok(None)` si el TXD no contiene esa textura.
+pub fn decode_texture(data: &[u8], name: &str) -> Result<Option<DecodedTexture>, TxdError> {
+    for child in txd_natives(data)? {
+        let (info, palette, mip0) = parse_texture_native(child)?;
+        if info.name.eq_ignore_ascii_case(name) {
+            return decode_native(&info, palette, mip0).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn decode_native(info: &TexInfo, palette: &[u8], mip0: &[u8]) -> Result<DecodedTexture, TxdError> {
+    let (w, h) = (info.width as usize, info.height as usize);
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(TxdError::Truncated("dimensiones de textura"));
+    }
+    let n = w * h;
+    let need = |bytes: usize| if mip0.len() >= bytes { Ok(()) } else { Err(TxdError::Truncated("datos de píxeles")) };
+    let fmt = info.format_name();
+    let rgba: Vec<u8> = match fmt.as_str() {
+        "DXT1" | "DXT3" | "DXT5" => {
+            let kind = match fmt.as_str() {
+                "DXT1" => crate::pixels::Dxt::D1,
+                "DXT3" => crate::pixels::Dxt::D3,
+                _ => crate::pixels::Dxt::D5,
+            };
+            crate::pixels::decode_dxt(kind, w, h, mip0).ok_or(TxdError::Truncated("bloques DXT"))?
+        }
+        "8888" => {
+            need(n * 4)?;
+            mip0.chunks_exact(4).take(n).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+        }
+        "888" => {
+            // Algunos TXD guardan 888 con 4 bytes por píxel y otros con 3: se deduce del tamaño.
+            if mip0.len() >= n * 4 {
+                mip0.chunks_exact(4).take(n).flat_map(|p| [p[2], p[1], p[0], 255]).collect()
+            } else {
+                need(n * 3)?;
+                mip0.chunks_exact(3).take(n).flat_map(|p| [p[2], p[1], p[0], 255]).collect()
+            }
+        }
+        "565" | "1555" | "4444" | "555" => {
+            need(n * 2)?;
+            let f = fmt.as_str();
+            mip0.chunks_exact(2).take(n).flat_map(|p| crate::pixels::expand16(f, u16::from_le_bytes([p[0], p[1]]))).collect()
+        }
+        "PAL8" => {
+            need(n)?;
+            if palette.len() < 1024 {
+                return Err(TxdError::Truncated("paleta"));
+            }
+            mip0[..n].iter().flat_map(|&i| {
+                let q = &palette[i as usize * 4..i as usize * 4 + 4];
+                [q[0], q[1], q[2], q[3]]
+            }).collect()
+        }
+        _ => return Err(TxdError::UnsupportedPlatform(0xF000_0000 | (info.raster_format & 0xFFFF))),
+    };
+    Ok(DecodedTexture { width: w as u32, height: h as u32, rgba })
+}
+
+fn parse_texture_native(body: &[u8]) -> Result<(TexInfo, &[u8], &[u8]), TxdError> {
     let mut c = Cursor::new(body);
     let sh = c.header("struct de textura")?;
     if sh.ty != CHUNK_STRUCT {
@@ -231,7 +304,15 @@ fn parse_texture_native(body: &[u8]) -> Result<TexInfo, TxdError> {
     } else {
         0
     };
-    let mut consistent = s.take(palette_bytes, "paleta").is_ok();
+    let mut palette: &[u8] = &[];
+    let mut consistent = match s.take(palette_bytes, "paleta") {
+        Ok(p) => {
+            palette = p;
+            true
+        }
+        Err(_) => false,
+    };
+    let mut mip0: &[u8] = &[];
 
     let mut data_bytes = 0u64;
     let mut first_mip_bytes = 0u32;
@@ -243,7 +324,11 @@ fn parse_texture_native(body: &[u8]) -> Result<TexInfo, TxdError> {
                         first_mip_bytes = size;
                     }
                     data_bytes += size as u64;
-                    let _ = s.take(size as usize, "datos de mip");
+                    if let Ok(m) = s.take(size as usize, "datos de mip") {
+                        if i == 0 {
+                            mip0 = m;
+                        }
+                    }
                 }
                 _ => {
                     consistent = false;
@@ -253,7 +338,7 @@ fn parse_texture_native(body: &[u8]) -> Result<TexInfo, TxdError> {
         }
     }
 
-    Ok(TexInfo {
+    let info = TexInfo {
         name,
         mask,
         platform,
@@ -267,7 +352,8 @@ fn parse_texture_native(body: &[u8]) -> Result<TexInfo, TxdError> {
         data_bytes,
         first_mip_bytes,
         data_consistent: consistent,
-    })
+    };
+    Ok((info, palette, mip0))
 }
 
 #[cfg(test)]
