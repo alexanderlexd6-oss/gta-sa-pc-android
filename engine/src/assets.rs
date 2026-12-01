@@ -269,6 +269,8 @@ pub fn full_report(game_dir: &Path, sample: usize) -> Vec<String> {
     let mut lines = txd_report(game_dir, sample);
     lines.push(String::new());
     lines.extend(dff_report(game_dir, sample));
+    lines.push(String::new());
+    lines.extend(crate::world::world_report(game_dir));
     lines
 }
 

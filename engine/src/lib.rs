@@ -14,6 +14,7 @@ pub mod screen;
 pub mod text;
 pub mod txd;
 pub mod viewer;
+pub mod world;
 
 #[cfg(target_os = "android")]
 mod android;
