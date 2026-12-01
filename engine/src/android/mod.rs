@@ -80,11 +80,11 @@ impl App {
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
             shown.push(String::new());
-            shown.push("ANALIZANDO TEXTURAS...".into());
+            shown.push("ANALIZANDO TEXTURAS Y MODELOS...".into());
             let (tx, rx) = mpsc::channel();
             let dir = r.dir.clone();
             std::thread::spawn(move || {
-                let lines = assets::txd_report(&dir, 300);
+                let lines = assets::full_report(&dir, 300);
                 logfile::line(&lines.join("\n"));
                 let _ = tx.send(lines);
             });

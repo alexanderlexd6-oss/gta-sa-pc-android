@@ -1,5 +1,6 @@
 //! Informes sobre los recursos del juego (por ahora: muestra de texturas de gta3.img).
 
+use crate::dff;
 use crate::game::find_ci;
 use crate::img;
 use crate::txd::{self, TexInfo};
@@ -130,6 +131,158 @@ pub fn txd_report(game_dir: &Path, sample: usize) -> Vec<String> {
     }
 }
 
+const MAX_DFF_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+pub struct DffStats {
+    pub total: usize,
+    pub read: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+    pub geometries: usize,
+    pub vertices: u64,
+    pub triangles: u64,
+    pub max_vertices: usize,
+    pub max_triangles: usize,
+    pub materials: u64,
+    pub textured_materials: u64,
+    pub with_normals: usize,
+    pub with_prelit: usize,
+    pub with_uv: usize,
+    pub bad_geometries: usize,
+    pub example_name: Option<String>,
+    pub example: Option<dff::Dff>,
+}
+
+/// Bytes por vertice / triangulo que usaria el motor en memoria (pos 12 + normal 12 + UV 8 + color 4; 3 x u16).
+const BYTES_PER_VERTEX: f64 = 36.0;
+const BYTES_PER_TRIANGLE: f64 = 6.0;
+
+pub fn add_dff(s: &mut DffStats, name: &str, d: dff::Dff) {
+    for g in &d.geometries {
+        s.geometries += 1;
+        s.vertices += g.positions.len() as u64;
+        s.triangles += g.triangles.len() as u64;
+        s.max_vertices = s.max_vertices.max(g.positions.len());
+        s.max_triangles = s.max_triangles.max(g.triangles.len());
+        s.materials += g.materials.len() as u64;
+        s.textured_materials += g.materials.iter().filter(|m| m.texture.is_some()).count() as u64;
+        if !g.normals.is_empty() {
+            s.with_normals += 1;
+        }
+        if !g.colors.is_empty() {
+            s.with_prelit += 1;
+        }
+        if !g.uvs.is_empty() {
+            s.with_uv += 1;
+        }
+        if g.bad_triangles() > 0 || g.bad_material_ids() > 0 {
+            s.bad_geometries += 1;
+        }
+    }
+    if s.example.is_none() && d.geometries.iter().any(|g| !g.materials.is_empty() && g.positions.len() > 3) {
+        s.example_name = Some(name.to_string());
+        s.example = Some(d);
+    }
+}
+
+/// Lee hasta `sample` DFF repartidos uniformemente por el IMG `img_path`.
+pub fn sample_dffs(img_path: &Path, sample: usize) -> Result<DffStats, String> {
+    let file = File::open(img_path).map_err(|e| format!("{}: {e}", img_path.display()))?;
+    let mut r = BufReader::new(file);
+    let entries = img::read_directory(&mut r).map_err(|e| e.to_string())?;
+    let dffs: Vec<_> = entries.iter().filter(|e| e.extension().as_deref() == Some("dff")).collect();
+    let mut st = DffStats { total: dffs.len(), ..Default::default() };
+    if dffs.is_empty() || sample == 0 {
+        return Ok(st);
+    }
+    let stride = (dffs.len() / sample).max(1);
+    for e in dffs.iter().step_by(stride).take(sample) {
+        if e.size > MAX_DFF_BYTES {
+            st.failed += 1;
+            st.first_error.get_or_insert_with(|| format!("{}: tamano absurdo", e.name));
+            continue;
+        }
+        let parsed = img::read_entry(&mut r, e).map_err(|x| x.to_string()).and_then(|b| dff::parse_dff(&b).map_err(|x| x.to_string()));
+        match parsed {
+            Ok(d) => {
+                st.read += 1;
+                add_dff(&mut st, &e.name, d);
+            }
+            Err(msg) => {
+                st.failed += 1;
+                st.first_error.get_or_insert_with(|| format!("{}: {msg}", e.name));
+            }
+        }
+    }
+    Ok(st)
+}
+
+pub fn dff_report_lines(st: &DffStats, seconds: f32) -> Vec<String> {
+    let mut l = vec![format!(
+        "MODELOS (MUESTRA {} DE {} DFF, {:.1} S): LEIDOS {} FALLOS {}",
+        st.read + st.failed, st.total, seconds, st.read, st.failed
+    )];
+    if let Some(e) = &st.first_error {
+        l.push(format!("PRIMER ERROR: {e}"));
+    }
+    if st.geometries == 0 {
+        return l;
+    }
+    let n = st.geometries as f64;
+    l.push(format!(
+        "{} GEOMETRIAS. VERTICES MEDIOS {:.0} (MAX {}), TRIANGULOS MEDIOS {:.0} (MAX {})",
+        st.geometries,
+        st.vertices as f64 / n,
+        st.max_vertices,
+        st.triangles as f64 / n,
+        st.max_triangles
+    ));
+    l.push(format!(
+        "MATERIALES {} ({} CON TEXTURA). CON UV {}, NORMALES {}, COLOR PRECALC. {}{}",
+        st.materials,
+        st.textured_materials,
+        st.with_uv,
+        st.with_normals,
+        st.with_prelit,
+        if st.bad_geometries > 0 { format!("  (INDICES MALOS: {})", st.bad_geometries) } else { String::new() }
+    ));
+    let read = st.read.max(1) as f64;
+    let bytes = (st.vertices as f64 * BYTES_PER_VERTEX + st.triangles as f64 * BYTES_PER_TRIANGLE) * st.total as f64 / read;
+    l.push(format!("ESTIMACION GEOMETRIA DE TODOS LOS DFF DE GTA3.IMG: {:.0} MB", bytes / 1_048_576.0));
+    if let (Some(name), Some(d)) = (&st.example_name, &st.example) {
+        if let Some(g) = d.geometries.iter().find(|g| !g.materials.is_empty()) {
+            let tex: Vec<String> = g.materials.iter().take(3).map(|m| m.texture.clone().unwrap_or_else(|| "-".into())).collect();
+            l.push(format!(
+                "EJEMPLO {name}: {} VERT, {} TRI, TEXTURAS {}",
+                g.positions.len(),
+                g.triangles.len(),
+                tex.join(" ")
+            ));
+        }
+    }
+    l
+}
+
+/// Informe completo (texturas + modelos) sobre la carpeta del juego; pensado para un hilo de fondo.
+pub fn full_report(game_dir: &Path, sample: usize) -> Vec<String> {
+    let mut lines = txd_report(game_dir, sample);
+    lines.push(String::new());
+    lines.extend(dff_report(game_dir, sample));
+    lines
+}
+
+pub fn dff_report(game_dir: &Path, sample: usize) -> Vec<String> {
+    let Some(path) = find_ci(game_dir, "models/gta3.img") else {
+        return vec!["MODELOS: NO SE ENCONTRO MODELS/GTA3.IMG".into()];
+    };
+    let t0 = Instant::now();
+    match sample_dffs(&path, sample) {
+        Ok(st) => dff_report_lines(&st, t0.elapsed().as_secs_f32()),
+        Err(e) => vec![format!("MODELOS: ERROR {e}")],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +365,30 @@ mod tests {
         assert_eq!(st.txds_read, 5);
         let lines = txd_report(Path::new("/no/existe"), 5);
         assert!(lines[0].contains("NO SE ENCONTRO"));
+    }
+
+    #[test]
+    fn samples_dffs_and_reports() {
+        use crate::dff::test_util::{clump, geometry};
+        let ok = clump(&[geometry(&[[0.0; 3], [1.0; 3], [2.0; 3], [3.0; 3]], &[(0, 1, 2, 0), (1, 2, 3, 0)], &[Some("wall")])]);
+        let dir = fake_img(&[], 0);
+        // IMG propio con DFF: reutilizamos el constructor poniendo los DFF como "txd" y renombrando.
+        let dir2 = fake_img(&[ok.clone(), vec![1u8; 50]], 0);
+        let _ = dir;
+        let img_path = dir2.join("models/gta3.img");
+        let mut bytes = std::fs::read(&img_path).unwrap();
+        // renombra t0.txd/t1.txd -> t0.dff/t1.dff en el directorio
+        for i in 0..2 {
+            let off = 8 + 32 * i + 8;
+            bytes[off..off + 6].copy_from_slice(format!("t{i}.dff").as_bytes());
+        }
+        std::fs::write(&img_path, bytes).unwrap();
+        let st = sample_dffs(&img_path, 10).unwrap();
+        assert_eq!((st.total, st.read, st.failed), (2, 1, 1));
+        assert_eq!((st.vertices, st.triangles), (4, 2));
+        assert_eq!(st.textured_materials, 1);
+        let text = dff_report_lines(&st, 0.1).join("\n");
+        assert!(text.contains("LEIDOS 1 FALLOS 1"), "{text}");
+        assert!(text.contains("TEXTURAS wall"), "{text}");
     }
 }
