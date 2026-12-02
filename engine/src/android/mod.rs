@@ -8,13 +8,15 @@ mod gpu;
 mod handoff;
 mod logfile;
 
-use crate::{assets, game, mapscene, viewer};
+use crate::streaming::{self, StreamMsg};
+use crate::{assets, game, viewer};
 use crate::screen::{self, ScreenInput};
 use gpu::{Gpu, ViewMode};
 use std::collections::HashMap;
 use std::time::Instant;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use winit::application::ApplicationHandler;
 use winit::event::{TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -31,9 +33,12 @@ struct App {
     /// Modelo de muestra preparado en segundo plano, y las líneas extra (informe, aviso del modelo) que se ven bajo la pantalla base.
     model_rx: Option<mpsc::Receiver<Result<viewer::ShowModel, String>>>,
     extra: Vec<String>,
-    map_rx: Option<mpsc::Receiver<Result<mapscene::MapScene, String>>>,
-    /// Descripción del trozo de mapa cargado (para el texto sobre la escena, junto a los FPS).
-    map_info: String,
+    /// Mensajes del hilo que carga el mapa por zonas, su señal de parada y la posición de la cámara que sigue.
+    stream_rx: Option<mpsc::Receiver<StreamMsg>>,
+    stream_stop: Option<Arc<AtomicBool>>,
+    cam_shared: Arc<Mutex<[f32; 2]>>,
+    /// ¿Ya se avisó en el informe de que el mapa por zonas está funcionando?
+    stream_announced: bool,
     /// Dedos apoyados en la pantalla (modo mapa): izquierda = mover, derecha = mirar.
     touches: HashMap<u64, TouchState>,
     last_frame: Instant,
@@ -52,8 +57,6 @@ struct TouchState {
 
 /// Punto del mapa que se carga: Grove Street, Los Santos.
 const MAP_CENTER: [f32; 2] = [2495.0, -1665.0];
-const MAP_RADIUS: f32 = 450.0;
-const MAP_MAX_INSTANCES: usize = 6000;
 /// Velocidad de vuelo con el stick al máximo (metros por segundo).
 const FLY_SPEED: f32 = 40.0;
 
@@ -107,7 +110,11 @@ impl App {
         // Informe de texturas en segundo plano (puede tardar varios segundos en leer cientos de TXD).
         self.textures_rx = None;
         self.model_rx = None;
-        self.map_rx = None;
+        if let Some(stop) = self.stream_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.stream_rx = None;
+        self.stream_announced = false;
         self.extra.clear();
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
@@ -116,6 +123,15 @@ impl App {
             let (tx, rx) = mpsc::channel();
             let (mtx, mrx) = mpsc::channel();
             let (ptx, prx) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let cam = self.cam_shared.clone();
+            if let Ok(mut c) = cam.lock() {
+                *c = MAP_CENTER;
+            }
+            if let Some(g) = self.gpu.as_mut() {
+                g.camera = crate::camera::Camera::new([MAP_CENTER[0] - 30.0, MAP_CENTER[1], 60.0], 0.0, -0.2);
+            }
             let dir = r.dir.clone();
             std::thread::spawn(move || {
                 let lines = assets::full_report(&dir, 300);
@@ -128,17 +144,13 @@ impl App {
                     Err(e) => logfile::line(&format!("Modelo de muestra: {e}")),
                 }
                 let _ = mtx.send(model);
-                let t1 = std::time::Instant::now();
-                let scene = mapscene::load_map_scene(&dir, MAP_CENTER, MAP_RADIUS, MAP_MAX_INSTANCES);
-                match &scene {
-                    Ok(sc) => logfile::line(&format!("Mapa: {} ({:.1} s)", sc.describe(), t1.elapsed().as_secs_f32())),
-                    Err(e) => logfile::line(&format!("Mapa 3D: {e}")),
-                }
-                let _ = ptx.send(scene);
+                // El hilo se queda cargando y descargando zonas según donde esté la cámara.
+                streaming::run(&dir, cam, ptx, stop_thread);
             });
             self.textures_rx = Some(rx);
             self.model_rx = Some(mrx);
-            self.map_rx = Some(prx);
+            self.stream_rx = Some(prx);
+            self.stream_stop = Some(stop);
         }
         self.base = Some((lines, bg));
 
@@ -162,32 +174,38 @@ impl App {
         }
     }
 
-    /// Recoge el trozo de mapa cuando está listo (después del modelo, para que las líneas salgan en orden).
+    /// Aplica los mensajes del hilo de streaming (unos pocos por fotograma para no provocar tirones).
     fn poll_map(&mut self) {
-        if self.textures_rx.is_some() || self.model_rx.is_some() {
-            return;
-        }
-        let got = self.map_rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        let Some(res) = got else { return };
-        self.map_rx = None;
-        match res {
-            Ok(scene) => {
-                self.map_info = scene.describe();
-                self.extra.push(format!("MAPA 3D: {}", self.map_info));
-                self.extra.push("EN EL MAPA: IZQUIERDA = MOVER, DERECHA = MIRAR, ESQUINA SUPERIOR IZQUIERDA = CAMBIAR VISTA".into());
-                if let Some(g) = self.gpu.as_mut() {
-                    g.set_map(&scene);
-                    if let Some(e) = &g.mesh_error {
-                        logfile::line(&format!("Visor 3D no disponible: {e}"));
-                        self.extra.pop();
-                        self.extra.pop();
-                        self.extra.push(format!("VISOR 3D NO DISPONIBLE: {e}"));
+        for _ in 0..4 {
+            let Some(rx) = &self.stream_rx else { return };
+            let Ok(msg) = rx.try_recv() else { return };
+            if let StreamMsg::Failed(e) = &msg {
+                logfile::line(&format!("Mapa por zonas: {e}"));
+                self.extra.push(format!("MAPA 3D: NO SE PUDO PREPARAR ({e})"));
+                self.stream_rx = None;
+                self.show_extra();
+                return;
+            }
+            let is_cell = matches!(msg, StreamMsg::AddCell { .. });
+            if let Some(g) = self.gpu.as_mut() {
+                g.apply_stream(msg);
+                if let Some(e) = &g.mesh_error {
+                    logfile::line(&format!("Visor 3D no disponible: {e}"));
+                    self.extra.push(format!("VISOR 3D NO DISPONIBLE: {e}"));
+                    self.stream_rx = None;
+                    if let Some(stop) = &self.stream_stop {
+                        stop.store(true, Ordering::Relaxed);
                     }
+                    self.show_extra();
+                    return;
                 }
             }
-            Err(e) => self.extra.push(format!("MAPA 3D: NO SE PUDO PREPARAR ({e})")),
+            if is_cell && !self.stream_announced && self.gpu.as_ref().map_or(false, |g| g.has_map()) {
+                self.stream_announced = true;
+                self.extra.push("MAPA 3D POR ZONAS LISTO. EN EL MAPA: IZQUIERDA = MOVER, DERECHA = MIRAR, ESQUINA SUPERIOR IZQUIERDA = CAMBIAR VISTA".into());
+                self.show_extra();
+            }
         }
-        self.show_extra();
     }
 
     /// Mueve la cámara con los dedos y actualiza los FPS. Se llama en cada fotograma.
@@ -206,6 +224,10 @@ impl App {
             if fwd != 0.0 || side != 0.0 {
                 g.camera.advance(fwd, side, FLY_SPEED * dt);
             }
+            // El hilo de carga sigue a la cámara.
+            if let Ok(mut c) = self.cam_shared.lock() {
+                *c = [g.camera.pos[0], g.camera.pos[1]];
+            }
         }
         let secs = now.duration_since(self.fps_since).as_secs_f32();
         if secs >= 1.0 {
@@ -215,9 +237,10 @@ impl App {
             if g.mode == ViewMode::Map {
                 let p = g.camera.pos;
                 let (shown, total) = g.map_stats;
+                let (cells, models, images) = g.world_stats();
                 g.set_map_caption(vec![
                     format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}  DIBUJA {}/{}", fps, p[0], p[1], p[2], shown, total),
-                    self.map_info.clone(),
+                    format!("ZONAS {}  MODELOS {}  TEXTURAS {}", cells, models, images),
                 ]);
             }
         }
@@ -358,7 +381,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), map_rx: None, map_info: String::new(), touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

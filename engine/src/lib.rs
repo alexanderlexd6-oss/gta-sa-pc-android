@@ -14,6 +14,7 @@ pub mod math;
 pub mod paths;
 pub mod pixels;
 pub mod screen;
+pub mod streaming;
 pub mod text;
 pub mod txd;
 pub mod viewer;

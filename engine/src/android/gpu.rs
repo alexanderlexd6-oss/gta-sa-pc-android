@@ -4,7 +4,8 @@
 
 use crate::camera::Camera;
 use crate::frustum::{self, Cullable, Frustum};
-use crate::mapscene::MapScene;
+use crate::streaming::{StreamInstance, StreamMsg, StreamModel};
+use std::collections::HashMap;
 use crate::math;
 use crate::text;
 use crate::viewer::ShowModel;
@@ -89,18 +90,78 @@ struct GpuMapModel {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     batches: Vec<DrawBatch>,
+    bound_center: [f32; 3],
+    bound_radius: f32,
+    _buffers: Vec<wgpu::Buffer>,
 }
 
-struct GpuMap {
-    models: Vec<GpuMapModel>,
-    /// (modelo, matriz de colocación) ya ordenados por modelo.
-    instances: Vec<(usize, math::Mat4)>,
-    /// Esfera envolvente en el mundo de cada instancia (mismo orden que `instances`).
+struct GpuInst {
+    model: i32,
+    matrix: math::Mat4,
+}
+
+/// Mundo cargado por zonas: modelos y texturas compartidos, e instancias agrupadas por celda.
+struct GpuWorld {
+    models: HashMap<i32, GpuMapModel>,
+    images: HashMap<u32, (wgpu::Texture, wgpu::TextureView)>,
+    cells: HashMap<(i32, i32), Vec<(GpuInst, Cullable)>>,
+    /// Todas las instancias de todas las celdas, ordenadas por modelo (se rehace al cambiar las celdas).
+    flat: Vec<GpuInst>,
+    /// Esfera envolvente en el mundo de cada instancia de `flat`.
     cull: Vec<Cullable>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    _textures: Vec<wgpu::Texture>,
-    _buffers: Vec<wgpu::Buffer>,
+    white: (wgpu::Texture, wgpu::TextureView),
+}
+
+impl GpuWorld {
+    fn rebuild_flat(&mut self) {
+        let mut all: Vec<(i32, math::Mat4, Cullable)> = Vec::new();
+        for list in self.cells.values() {
+            for (i, c) in list {
+                all.push((i.model, i.matrix, *c));
+            }
+        }
+        all.sort_by_key(|x| x.0);
+        self.flat = all.iter().map(|(m, mat, _)| GpuInst { model: *m, matrix: *mat }).collect();
+        self.cull = all.into_iter().map(|(_, _, c)| c).collect();
+    }
+}
+
+/// Máximo de instancias que se dibujan por fotograma (tamaño del búfer de matrices).
+const MAX_VISIBLE: usize = 4096;
+
+/// Convierte una instancia del hilo de streaming en matriz y esfera envolvente en el mundo.
+/// `None` si su modelo no está subido a la GPU.
+fn gpu_instance(world: &GpuWorld, i: &StreamInstance) -> Option<(GpuInst, Cullable)> {
+    let m = world.models.get(&i.model)?;
+    let matrix = math::placement(i.pos, i.rot);
+    let c = m.bound_center;
+    let w = math::transform(&matrix, [c[0], c[1], c[2], 1.0]);
+    let cull = Cullable { center: [w[0], w[1], w[2]], radius: m.bound_radius, max_dist: i.draw_dist };
+    Some((GpuInst { model: i.model, matrix }, cull))
+}
+
+fn create_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]) -> (wgpu::Texture, wgpu::TextureView) {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("world-texture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        rgba,
+        wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
+        size,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 /// Separación entre las matrices de cada instancia en el búfer uniforme (offset dinámico; 256 vale en cualquier GPU).
@@ -149,7 +210,7 @@ pub struct Gpu {
     caption: Vec<String>,
     map_caption: Vec<String>,
     caption_overlay: Option<Overlay>,
-    map: Option<GpuMap>,
+    world: Option<GpuWorld>,
     pub mode: ViewMode,
     pub camera: Camera,
     visible: Vec<usize>,
@@ -375,7 +436,7 @@ impl Gpu {
             caption: Vec::new(),
             map_caption: Vec::new(),
             caption_overlay: None,
-            map: None,
+            world: None,
             mode: ViewMode::Report,
             camera: Camera::new([0.0, 0.0, 50.0], 0.0, 0.0),
             visible: Vec::new(),
@@ -546,7 +607,12 @@ impl Gpu {
     }
 
     pub fn has_map(&self) -> bool {
-        self.map.is_some()
+        self.world.as_ref().map_or(false, |w| !w.flat.is_empty())
+    }
+
+    /// (celdas, modelos, texturas) cargados ahora mismo.
+    pub fn world_stats(&self) -> (usize, usize, usize) {
+        self.world.as_ref().map_or((0, 0, 0), |w| (w.cells.len(), w.models.len(), w.images.len()))
     }
 
     /// Pasa a la siguiente vista disponible: informe -> modelo -> mapa -> informe.
@@ -558,7 +624,7 @@ impl Gpu {
             let ok = match order[i] {
                 ViewMode::Report => true,
                 ViewMode::Model => self.mesh.is_some(),
-                ViewMode::Map => self.map.is_some(),
+                ViewMode::Map => self.has_map(),
             };
             if ok {
                 self.mode = order[i];
@@ -577,123 +643,141 @@ impl Gpu {
         }
     }
 
-    /// Sube el trozo de mapa a la GPU: búferes por modelo, una textura por imagen compartida y un
-    /// búfer uniforme con una matriz por instancia (offset dinámico).
-    pub fn set_map(&mut self, scene: &MapScene) {
-        if self.mesh_error.is_some() {
+    fn ensure_world(&mut self) {
+        if self.world.is_some() {
             return;
         }
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let map = self.upload_map(scene);
-        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
-            self.mesh_error = Some(e.to_string());
-            return;
-        }
-        self.map = Some(map);
-        self.camera = Camera::new([scene.center[0] - 30.0, scene.center[1], scene.center[2] + 25.0], 0.0, -0.2);
-    }
-
-    fn upload_map(&self, scene: &MapScene) -> GpuMap {
-        let make_tex = |w: u32, h: u32, rgba: &[u8]| {
-            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("map-texture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            self.queue.write_texture(
-                wgpu::ImageCopyTexture { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                rgba,
-                wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
-                size,
-            );
-            tex
-        };
-        let mut textures = Vec::new();
-        let mut views = Vec::new();
-        for im in &scene.images {
-            let t = make_tex(im.width, im.height, &im.rgba);
-            views.push(t.create_view(&wgpu::TextureViewDescriptor::default()));
-            textures.push(t);
-        }
-        let white = make_tex(1, 1, &[255, 255, 255, 255]);
-        let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
-        textures.push(white);
-
-        let mut buffers = Vec::new();
-        let mut models = Vec::new();
-        for m in &scene.models {
-            let mut vbytes = Vec::with_capacity(m.vertices.len() * 24);
-            for v in &m.vertices {
-                vbytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
-                vbytes.extend_from_slice(&v.color);
-            }
-            let ibytes: Vec<u8> = m.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("map-vertices"),
-                contents: &vbytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("map-indices"),
-                contents: &ibytes,
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            let mut batches = Vec::new();
-            for b in &m.batches {
-                let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
-                let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("map-material-color"),
-                    contents: &color,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let view = b.image.and_then(|i| views.get(i)).unwrap_or(&white_view);
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("map-material-bg"),
-                    layout: &self.material_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
-                        wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
-                    ],
-                });
-                buffers.push(ubuf);
-                batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
-            }
-            models.push(GpuMapModel { vertices, indices, batches });
-        }
-
-        let instances: Vec<(usize, math::Mat4)> = scene.instances.iter().map(|i| (i.model, math::placement(i.pos, i.rot))).collect();
-        let cull: Vec<Cullable> = scene
-            .instances
-            .iter()
-            .zip(&instances)
-            .map(|(i, (_, m))| {
-                let c = scene.models[i.model].bound_center;
-                let w = math::transform(m, [c[0], c[1], c[2], 1.0]);
-                Cullable { center: [w[0], w[1], w[2]], radius: scene.models[i.model].bound_radius, max_dist: i.draw_dist }
-            })
-            .collect();
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("map-instances"),
-            size: (instances.len().max(1) as u64) * INSTANCE_STRIDE,
+            label: Some("world-instances"),
+            size: MAX_VISIBLE as u64 * INSTANCE_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("map-frame-bg"),
+            label: Some("world-frame-bg"),
             layout: &self.frame_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: wgpu::BufferSize::new(64) }),
             }],
         });
-        GpuMap { models, instances, cull, uniform, bind_group, _textures: textures, _buffers: buffers }
+        let white = create_rgba_texture(&self.device, &self.queue, 1, 1, &[255, 255, 255, 255]);
+        self.world = Some(GpuWorld {
+            models: HashMap::new(),
+            images: HashMap::new(),
+            cells: HashMap::new(),
+            flat: Vec::new(),
+            cull: Vec::new(),
+            uniform,
+            bind_group,
+            white,
+        });
+    }
+
+    /// Aplica un mensaje del hilo de streaming (sube o libera modelos, texturas y celdas).
+    pub fn apply_stream(&mut self, msg: StreamMsg) {
+        if self.mesh_error.is_some() {
+            return;
+        }
+        self.ensure_world();
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        if let Some(mut world) = self.world.take() {
+            self.apply_stream_inner(&mut world, msg);
+            self.world = Some(world);
+        }
+        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
+            self.mesh_error = Some(e.to_string());
+            self.world = None;
+            if self.mode == ViewMode::Map {
+                self.mode = ViewMode::Report;
+                self.rebuild_overlay();
+            }
+        }
+    }
+
+    fn apply_stream_inner(&mut self, world: &mut GpuWorld, msg: StreamMsg) {
+        match msg {
+            StreamMsg::AddImages(list) => {
+                for (id, im) in list {
+                    world.images.insert(id, create_rgba_texture(&self.device, &self.queue, im.width, im.height, &im.rgba));
+                }
+            }
+            StreamMsg::AddModels(list) => {
+                for (id, m) in list {
+                    let gm = self.upload_stream_model(world, &m);
+                    world.models.insert(id, gm);
+                }
+            }
+            StreamMsg::AddCell { cell, instances } => {
+                let first_content = world.flat.is_empty() && !instances.is_empty();
+                let z_sum: f32 = instances.iter().map(|i| i.pos[2]).sum();
+                let n = instances.len().max(1) as f32;
+                let list: Vec<(GpuInst, Cullable)> = instances.iter().filter_map(|i: &StreamInstance| gpu_instance(world, i)).collect();
+                world.cells.insert(cell, list);
+                world.rebuild_flat();
+                if first_content {
+                    // La primera vez, sube la cámara por encima del terreno recién cargado.
+                    self.camera.pos[2] = z_sum / n + 25.0;
+                }
+            }
+            StreamMsg::RemoveCell(cell) => {
+                world.cells.remove(&cell);
+                world.rebuild_flat();
+            }
+            StreamMsg::RemoveModels(ids) => {
+                for id in ids {
+                    world.models.remove(&id);
+                }
+            }
+            StreamMsg::RemoveImages(ids) => {
+                for id in ids {
+                    world.images.remove(&id);
+                }
+            }
+            StreamMsg::Failed(_) => {}
+        }
+    }
+
+    fn upload_stream_model(&self, world: &GpuWorld, m: &StreamModel) -> GpuMapModel {
+        let mut vbytes = Vec::with_capacity(m.vertices.len() * 24);
+        for v in &m.vertices {
+            vbytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
+            vbytes.extend_from_slice(&v.color);
+        }
+        let ibytes: Vec<u8> = m.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world-vertices"),
+            contents: &vbytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world-indices"),
+            contents: &ibytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let mut buffers = Vec::new();
+        let mut batches = Vec::new();
+        for b in &m.batches {
+            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
+            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world-material-color"),
+                contents: &color,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let view = b.image.and_then(|i| world.images.get(&(i as u32))).map(|t| &t.1).unwrap_or(&world.white.1);
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world-material-bg"),
+                layout: &self.material_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+                ],
+            });
+            buffers.push(ubuf);
+            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
+        }
+        GpuMapModel { vertices, indices, batches, bound_center: m.bound_center, bound_radius: m.bound_radius, _buffers: buffers }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -721,21 +805,22 @@ impl Gpu {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
         let draw_model = self.mode == ViewMode::Model && self.mesh.is_some();
-        let draw_map = self.mode == ViewMode::Map && self.map.is_some();
+        let draw_map = self.mode == ViewMode::Map && self.has_map();
         if draw_map {
-            if let Some(map) = &self.map {
+            if let Some(world) = &self.world {
                 let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
                 let vp = math::mul(&math::perspective(0.9, aspect, 0.5, 900.0), &self.camera.view());
                 // Solo se dibuja lo que está dentro de la pantalla y a menos de su distancia de dibujo.
-                frustum::cull(&map.cull, self.camera.pos, &Frustum::from_view_proj(&vp), &mut self.visible);
-                self.map_stats = (self.visible.len(), map.instances.len());
+                frustum::cull(&world.cull, self.camera.pos, &Frustum::from_view_proj(&vp), &mut self.visible);
+                self.visible.truncate(MAX_VISIBLE);
+                self.map_stats = (self.visible.len(), world.flat.len());
                 let mut bytes = vec![0u8; self.visible.len().max(1) * INSTANCE_STRIDE as usize];
                 for (j, &k) in self.visible.iter().enumerate() {
-                    let mvp = math::mul(&vp, &map.instances[k].1);
+                    let mvp = math::mul(&vp, &world.flat[k].matrix);
                     let at = j * INSTANCE_STRIDE as usize;
                     bytes[at..at + 64].copy_from_slice(&f32_bytes(&math::to_array(&mvp)));
                 }
-                self.queue.write_buffer(&map.uniform, 0, &bytes);
+                self.queue.write_buffer(&world.uniform, 0, &bytes);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("map-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -755,16 +840,16 @@ impl Gpu {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(&self.mesh_pipeline);
-                let mut current = usize::MAX;
+                let mut current = i32::MIN;
                 for (j, &k) in self.visible.iter().enumerate() {
-                    let mi = map.instances[k].0;
-                    let model = &map.models[mi];
-                    if mi != current {
+                    let id = world.flat[k].model;
+                    let Some(model) = world.models.get(&id) else { continue };
+                    if id != current {
                         pass.set_vertex_buffer(0, model.vertices.slice(..));
                         pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        current = mi;
+                        current = id;
                     }
-                    pass.set_bind_group(0, &map.bind_group, &[(j as u64 * INSTANCE_STRIDE) as u32]);
+                    pass.set_bind_group(0, &world.bind_group, &[(j as u64 * INSTANCE_STRIDE) as u32]);
                     for b in &model.batches {
                         pass.set_bind_group(1, &b.bind_group, &[]);
                         pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
