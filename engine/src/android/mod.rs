@@ -9,7 +9,8 @@ mod handoff;
 mod logfile;
 
 use crate::streaming::{self, StreamMsg};
-use crate::physics::{CollisionWorld, Placed, Player, EYE_HEIGHT};
+use crate::character::{self, Character};
+use crate::physics::{CollisionWorld, Placed, Player};
 use crate::{assets, game, viewer};
 use crate::screen::{self, ScreenInput};
 use gpu::{Gpu, ViewMode};
@@ -48,6 +49,15 @@ struct App {
     jump_pending: bool,
     /// Último resumen de modelos que no se pudieron cargar.
     load_stats: String,
+    /// CJ cargado en segundo plano, su canal, y el estado de su animación.
+    char_rx: Option<mpsc::Receiver<Result<Character, String>>>,
+    cj: Option<Character>,
+    cj_verts: Vec<[f32; 3]>,
+    cj_anim: Option<usize>,
+    cj_time: f32,
+    cj_yaw: f32,
+    /// Animación elegida a mano para probarla (`None` = automática según lo que hace el personaje).
+    test_anim: Option<usize>,
     last_frame: Instant,
     fps_since: Instant,
     fps_frames: u32,
@@ -68,8 +78,15 @@ const MAP_CENTER: [f32; 2] = [2495.0, -1665.0];
 const FLY_SPEED: f32 = 40.0;
 /// Velocidad a pie con el stick al máximo (corriendo).
 const WALK_SPEED: f32 = 6.0;
+/// Velocidad caminando (stick a medias).
+const WALK_SLOW: f32 = 1.9;
+/// Altura de los ojos en primera persona (sin CJ).
+const EYE_HEIGHT: f32 = crate::physics::EYE_HEIGHT;
 /// Lado de las esquinas táctiles que cambian de vista, de modo y saltan.
 const CORNER: f32 = 240.0;
+/// Distancia de la cámara al personaje (tercera persona) y altura a la que mira (metros).
+const CAM_DIST: f32 = 3.4;
+const CAM_TARGET_H: f32 = 1.3;
 
 impl App {
     /// Recalcula qué mostrar. Se llama en cada `resumed`, así al volver de Ajustes se actualiza solo.
@@ -130,6 +147,13 @@ impl App {
         self.player = None;
         self.jump_pending = false;
         self.load_stats.clear();
+        self.char_rx = None;
+        self.cj = None;
+        self.cj_anim = None;
+        self.test_anim = None;
+        if let Some(g) = self.gpu.as_mut() {
+            g.update_character(&[], None);
+        }
         self.extra.clear();
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
@@ -147,6 +171,17 @@ impl App {
             if let Some(g) = self.gpu.as_mut() {
                 g.camera = crate::camera::Camera::new([MAP_CENTER[0] - 30.0, MAP_CENTER[1], 60.0], 0.0, -0.2);
             }
+            let (ctx, crx) = mpsc::channel();
+            let cdir = r.dir.clone();
+            std::thread::spawn(move || {
+                let res = character::load_character(&cdir);
+                match &res {
+                    Ok(c) => logfile::line(&c.report.join(" | ")),
+                    Err(e) => logfile::line(&format!("CJ: {e}")),
+                }
+                let _ = ctx.send(res);
+            });
+            self.char_rx = Some(crx);
             let dir = r.dir.clone();
             std::thread::spawn(move || {
                 let lines = assets::full_report(&dir, 300);
@@ -257,6 +292,8 @@ impl App {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.fps_frames += 1;
+        let mut char_update: Option<(f32, Option<f32>)> = None;
+        let anim_caption = self.anim_caption();
         let Some(g) = self.gpu.as_mut() else { return };
         if g.mode == ViewMode::Map {
             let (mut fwd, mut side) = (0.0f32, 0.0f32);
@@ -266,9 +303,23 @@ impl App {
             }
             if let Some(p) = self.player.as_mut() {
                 let (sy, cy) = g.camera.yaw.sin_cos();
-                let wish = [(cy * fwd + sy * side) * WALK_SPEED, (sy * fwd - cy * side) * WALK_SPEED];
+                let mag = (fwd * fwd + side * side).sqrt().min(1.0);
+                // Poco stick = caminar, mucho = correr.
+                let speed = if mag < 0.05 { 0.0 } else if mag < 0.55 { WALK_SLOW } else { WALK_SPEED };
+                let dir = [cy * fwd + sy * side, sy * fwd - cy * side];
+                let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-6);
+                let wish = [dir[0] / dl * speed, dir[1] / dl * speed];
                 p.step(&self.physics, wish, dt, std::mem::take(&mut self.jump_pending));
-                g.camera.pos = [p.pos[0], p.pos[1], p.pos[2] + EYE_HEIGHT];
+                if self.cj.is_some() {
+                    // Tercera persona: la cámara orbita detrás del personaje.
+                    let (sp, cp) = g.camera.pitch.sin_cos();
+                    let fwd3 = [cp * cy, cp * sy, sp];
+                    let target = [p.pos[0], p.pos[1], p.pos[2] + CAM_TARGET_H];
+                    g.camera.pos = [target[0] - fwd3[0] * CAM_DIST, target[1] - fwd3[1] * CAM_DIST, target[2] - fwd3[2] * CAM_DIST];
+                    char_update = Some((speed, (speed > 0.0).then(|| wish[1].atan2(wish[0]))));
+                } else {
+                    g.camera.pos = [p.pos[0], p.pos[1], p.pos[2] + EYE_HEIGHT];
+                }
             } else if fwd != 0.0 || side != 0.0 {
                 g.camera.advance(fwd, side, FLY_SPEED * dt);
             }
@@ -299,11 +350,20 @@ impl App {
                     "ARRIBA IZQ = VISTA  ARRIBA DER = CAMINAR/VOLAR  ABAJO DER = SALTAR".to_string(),
                 ];
                 let mut caption = caption;
+                if let Some(a) = anim_caption {
+                    caption.push(a);
+                }
                 if !self.load_stats.is_empty() {
                     caption.push(self.load_stats.clone());
                 }
                 g.set_map_caption(caption);
             }
+        }
+        match char_update {
+            Some((speed, heading)) => self.update_character(dt, speed, heading),
+            // Fuera del modo a pie el personaje se esconde.
+            None if self.player.is_none() => self.update_character(dt, 0.0, None),
+            None => {}
         }
     }
 
@@ -342,7 +402,90 @@ impl App {
                 self.show_extra();
             }
         }
+        self.poll_character();
         self.poll_map();
+    }
+
+    /// Recoge a CJ cuando el hilo de carga termina y lo sube a la GPU.
+    fn poll_character(&mut self) {
+        let Some(rx) = &self.char_rx else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        self.char_rx = None;
+        self.extra.push(String::new());
+        match res {
+            Ok(c) => {
+                self.extra.extend(c.report.iter().cloned());
+                let up = self.gpu.as_mut().map(|g| g.set_character(&c.model));
+                match up {
+                    Some(Ok(())) => self.cj = Some(c),
+                    Some(Err(e)) => self.extra.push(format!("CJ NO SE PUDO SUBIR A LA GPU: {e}")),
+                    None => {}
+                }
+            }
+            Err(e) => self.extra.push(format!("CJ: NO SE PUDO CARGAR ({e})")),
+        }
+        self.show_extra();
+    }
+
+    /// Elige la animación de CJ según lo que hace (o la que se está probando), la avanza y mueve sus vértices.
+    fn update_character(&mut self, dt: f32, speed: f32, heading: Option<f32>) {
+        let (Some(c), Some(g)) = (self.cj.as_ref(), self.gpu.as_mut()) else { return };
+        let Some(p) = self.player.as_ref() else {
+            g.update_character(&[], None);
+            return;
+        };
+        if let Some(h) = heading {
+            self.cj_yaw = h;
+        }
+        let auto = || -> Option<usize> {
+            let pick = |names: &[&str]| names.iter().find_map(|n| c.find_anim(n));
+            if !p.on_ground && !p.no_ground {
+                if p.vz > 0.0 { pick(&["JUMP_launch", "JUMP_glide"]) } else { pick(&["JUMP_glide", "JUMP_launch"]) }
+            } else if speed > 3.5 {
+                pick(&["run_player", "WALK_player"])
+            } else if speed > 0.3 {
+                pick(&["WALK_player", "run_player"])
+            } else {
+                pick(&["IDLE_stance", "Idle_stance", "idle_tired"])
+            }
+        };
+        let chosen = self.test_anim.or_else(auto);
+        if chosen != self.cj_anim {
+            self.cj_anim = chosen;
+            self.cj_time = 0.0;
+        }
+        self.cj_time += dt;
+        c.pose_vertices(chosen, self.cj_time, &mut self.cj_verts);
+        let m = character::world_matrix(p.pos, self.cj_yaw, c.ground_offset);
+        g.update_character(&self.cj_verts, Some(m));
+    }
+
+    /// Texto de la animación en uso para la pantalla.
+    fn anim_caption(&self) -> Option<String> {
+        let c = self.cj.as_ref()?;
+        self.player.as_ref()?;
+        let name = self.cj_anim.and_then(|i| c.anims.get(i)).map(|a| a.name.to_ascii_uppercase()).unwrap_or_else(|| "REPOSO".into());
+        Some(match self.test_anim {
+            Some(i) => format!("PRUEBA DE ANIMACION {}/{}: {}  (ABAJO IZQ = SIGUIENTE, ABAJO CENTRO = ANTERIOR)", i + 1, c.anims.len(), name),
+            None => format!("ANIMACION AUTOMATICA: {}  (ABAJO IZQ = PROBAR UNA POR UNA)", name),
+        })
+    }
+
+    /// Cambia la animación de prueba: `forward` avanza, si no retrocede; después de la última vuelve a automática.
+    fn step_test_anim(&mut self, forward: bool) {
+        let Some(c) = self.cj.as_ref() else { return };
+        let n = c.anims.len();
+        if n == 0 {
+            return;
+        }
+        self.test_anim = match (self.test_anim, forward) {
+            (None, true) => Some(0),
+            (None, false) => Some(n - 1),
+            (Some(i), true) if i + 1 < n => Some(i + 1),
+            (Some(_), true) => None,
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
     }
 }
 
@@ -381,6 +524,7 @@ impl ApplicationHandler for App {
             WindowEvent::Touch(t) => {
                 let (w, h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
                 let (x, y) = (t.location.x as f32, t.location.y as f32);
+                let mut forward_anim: Option<bool> = None;
                 match t.phase {
                     TouchPhase::Started => {
                         if let Some(g) = self.gpu.as_mut() {
@@ -393,6 +537,8 @@ impl ApplicationHandler for App {
                                 self.touches.clear();
                             } else if g.mode == ViewMode::Map && self.player.is_some() && x > w - CORNER && y > h - CORNER {
                                 self.jump_pending = true;
+                            } else if g.mode == ViewMode::Map && self.player.is_some() && self.cj.is_some() && y > h - CORNER && (x < CORNER || (x > w * 0.5 - CORNER * 0.5 && x < w * 0.5 + CORNER * 0.5)) {
+                                forward_anim = Some(x < CORNER);
                             } else if g.mode != ViewMode::Map || in_corner {
                                 let m = g.cycle_mode();
                                 logfile::line(&format!("Vista: {m:?}"));
@@ -413,6 +559,9 @@ impl ApplicationHandler for App {
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         self.touches.remove(&t.id);
                     }
+                }
+                if let Some(f) = forward_anim {
+                    self.step_test_anim(f);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -450,7 +599,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, test_anim: None, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

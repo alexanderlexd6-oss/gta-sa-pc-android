@@ -102,6 +102,12 @@ pub enum ViewMode {
     Map,
 }
 
+/// Personaje animado: malla con vértices reescribibles y copia en CPU de los bytes de vértice.
+struct GpuChar {
+    mesh: GpuMesh,
+    bytes: Vec<u8>,
+}
+
 struct GpuMapModel {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -246,6 +252,8 @@ pub struct Gpu {
     map_caption: Vec<String>,
     caption_overlay: Option<Overlay>,
     world: Option<GpuWorld>,
+    character: Option<GpuChar>,
+    char_matrix: Option<math::Mat4>,
     pub mode: ViewMode,
     pub camera: Camera,
     visible: Vec<usize>,
@@ -500,6 +508,8 @@ impl Gpu {
             map_caption: Vec::new(),
             caption_overlay: None,
             world: None,
+            character: None,
+            char_matrix: None,
             mode: ViewMode::Report,
             camera: Camera::new([0.0, 0.0, 50.0], 0.0, 0.0),
             visible: Vec::new(),
@@ -591,6 +601,11 @@ impl Gpu {
     }
 
     fn upload_model(&mut self, m: &ShowModel) {
+        self.mesh = Some(self.make_mesh(m, false));
+    }
+
+    /// Sube un modelo a la GPU. Con `dynamic` los vértices se pueden reescribir cada fotograma (personaje animado).
+    fn make_mesh(&self, m: &ShowModel, dynamic: bool) -> GpuMesh {
         let mut vbytes = Vec::with_capacity(m.vertices.len() * 24);
         for v in &m.vertices {
             vbytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
@@ -600,7 +615,7 @@ impl Gpu {
         let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model-vertices"),
             contents: &vbytes,
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: if dynamic { wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST } else { wgpu::BufferUsages::VERTEX },
         });
         let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("model-indices"),
@@ -662,7 +677,38 @@ impl Gpu {
             buffers.push(ubuf);
             batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
         }
-        self.mesh = Some(GpuMesh { vertices, indices, batches, center: m.center, radius: m.radius, _textures: textures, _buffers: buffers });
+        GpuMesh { vertices, indices, batches, center: m.center, radius: m.radius, _textures: textures, _buffers: buffers }
+    }
+
+    /// Sube el personaje animado (CJ). Si falla la validación de wgpu no se dibuja y se devuelve el motivo.
+    pub fn set_character(&mut self, m: &ShowModel) -> Result<(), String> {
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mesh = self.make_mesh(m, true);
+        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
+            self.character = None;
+            return Err(e.to_string());
+        }
+        let mut bytes = Vec::with_capacity(m.vertices.len() * 24);
+        for v in &m.vertices {
+            bytes.extend(f32_bytes(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]]));
+            bytes.extend_from_slice(&v.color);
+        }
+        self.character = Some(GpuChar { mesh, bytes });
+        Ok(())
+    }
+
+    /// Pone las posiciones del personaje de este fotograma y su matriz al mundo (`None` = no dibujarlo).
+    pub fn update_character(&mut self, positions: &[[f32; 3]], matrix: Option<math::Mat4>) {
+        self.char_matrix = matrix;
+        let (Some(c), Some(_)) = (self.character.as_mut(), matrix) else { return };
+        for (i, p) in positions.iter().enumerate() {
+            let at = i * 24;
+            if at + 12 > c.bytes.len() {
+                break;
+            }
+            c.bytes[at..at + 12].copy_from_slice(&f32_bytes(p));
+        }
+        self.queue.write_buffer(&c.mesh.vertices, 0, &c.bytes);
     }
 
     pub fn has_model(&self) -> bool {
@@ -715,7 +761,7 @@ impl Gpu {
         }
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world-instances"),
-            size: (MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE,
+            size: (MAX_VISIBLE as u64 + 2) * INSTANCE_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -943,6 +989,10 @@ impl Gpu {
                     MAX_VISIBLE as u64 * INSTANCE_STRIDE,
                     &frame_uniform(&sea, HORIZON_COLOR, FOG_START, FOG_END, horizon),
                 );
+                if let Some(cm) = self.char_matrix {
+                    let mvp = math::mul(&vp, &cm);
+                    self.queue.write_buffer(&world.uniform, (MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE, &frame_uniform(&mvp, HORIZON_COLOR, FOG_START, FOG_END, horizon));
+                }
                 // El cielo se dibuja con su propio uniforme (solo usa color de niebla y horizonte).
                 self.queue.write_buffer(&self.frame_buffer, 0, &frame_uniform(&math::IDENTITY, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -976,6 +1026,15 @@ impl Gpu {
                     pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
                 }
                 let mut current = i32::MIN;
+                if let (Some(c), Some(_)) = (&self.character, self.char_matrix) {
+                    pass.set_bind_group(0, &world.bind_group, &[((MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE) as u32]);
+                    pass.set_vertex_buffer(0, c.mesh.vertices.slice(..));
+                    pass.set_index_buffer(c.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for b in &c.mesh.batches {
+                        pass.set_bind_group(1, &b.bind_group, &[]);
+                        pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                    }
+                }
                 for (j, &k) in self.visible.iter().enumerate() {
                     let id = world.flat[k].model;
                     let Some(model) = world.models.get(&id) else { continue };
