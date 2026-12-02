@@ -119,7 +119,10 @@ struct GpuInst {
 /// Mundo cargado por zonas: modelos y texturas compartidos, e instancias agrupadas por celda.
 struct GpuWorld {
     models: HashMap<i32, GpuMapModel>,
-    images: HashMap<u32, (wgpu::Texture, wgpu::TextureView)>,
+    /// Textura, vista y bytes que ocupa en memoria de vídeo.
+    images: HashMap<u32, (wgpu::Texture, wgpu::TextureView, usize)>,
+    /// Plano de mar a nivel 0 que sigue a la cámara.
+    water: GpuMapModel,
     cells: HashMap<(i32, i32), Vec<(GpuInst, Cullable)>>,
     /// Todas las instancias de todas las celdas, ordenadas por modelo (se rehace al cambiar las celdas).
     flat: Vec<GpuInst>,
@@ -670,9 +673,12 @@ impl Gpu {
         self.world.as_ref().map_or(false, |w| !w.flat.is_empty())
     }
 
-    /// (celdas, modelos, texturas) cargados ahora mismo.
-    pub fn world_stats(&self) -> (usize, usize, usize) {
-        self.world.as_ref().map_or((0, 0, 0), |w| (w.cells.len(), w.models.len(), w.images.len()))
+    /// (celdas, modelos, texturas, MB de texturas) cargados ahora mismo.
+    pub fn world_stats(&self) -> (usize, usize, usize, f32) {
+        self.world.as_ref().map_or((0, 0, 0, 0.0), |w| {
+            let bytes: usize = w.images.values().map(|i| i.2).sum();
+            (w.cells.len(), w.models.len(), w.images.len(), bytes as f32 / 1_048_576.0)
+        })
     }
 
     /// Pasa a la siguiente vista disponible: informe -> modelo -> mapa -> informe.
@@ -709,7 +715,7 @@ impl Gpu {
         }
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world-instances"),
-            size: MAX_VISIBLE as u64 * INSTANCE_STRIDE,
+            size: (MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -722,7 +728,9 @@ impl Gpu {
             }],
         });
         let white = create_rgba_texture(&self.device, &self.queue, 1, 1, &[255, 255, 255, 255]);
+        let water = self.make_water(&white.1);
         self.world = Some(GpuWorld {
+            water,
             models: HashMap::new(),
             images: HashMap::new(),
             cells: HashMap::new(),
@@ -759,7 +767,8 @@ impl Gpu {
         match msg {
             StreamMsg::AddImages(list) => {
                 for (id, im) in list {
-                    world.images.insert(id, create_rgba_texture(&self.device, &self.queue, im.width, im.height, &im.rgba));
+                    let (t, v) = create_rgba_texture(&self.device, &self.queue, im.width, im.height, &im.rgba);
+                    world.images.insert(id, (t, v, im.rgba.len()));
                 }
             }
             StreamMsg::AddModels(list) => {
@@ -795,6 +804,50 @@ impl Gpu {
                 }
             }
             StreamMsg::Failed(_) | StreamMsg::Debug(_) => {}
+        }
+    }
+
+    /// Plano de mar de 6 km de lado, azul, sin textura (usa la blanca de 1x1).
+    fn make_water(&self, white_view: &wgpu::TextureView) -> GpuMapModel {
+        const R: f32 = 3000.0;
+        let mut vbytes = Vec::new();
+        for (x, y) in [(-R, -R), (R, -R), (R, R), (-R, R)] {
+            vbytes.extend(f32_bytes(&[x, y, 0.0, 0.0, 0.0]));
+            vbytes.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        let ibytes: Vec<u8> = [0u32, 1, 2, 0, 2, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("water-vertices"),
+            contents: &vbytes,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("water-indices"),
+            contents: &ibytes,
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let color = f32_bytes(&[0.10, 0.30, 0.48, 1.0]);
+        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("water-color"),
+            contents: &color,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water-bg"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(white_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.mesh_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: ubuf.as_entire_binding() },
+            ],
+        });
+        GpuMapModel {
+            vertices,
+            indices,
+            batches: vec![DrawBatch { first: 0, count: 6, bind_group }],
+            bound_center: [0.0; 3],
+            bound_radius: R,
+            _buffers: vec![ubuf],
         }
     }
 
@@ -884,6 +937,12 @@ impl Gpu {
                     bytes[at..at + FRAME_UNIFORM_BYTES].copy_from_slice(&frame_uniform(&mvp, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 }
                 self.queue.write_buffer(&world.uniform, 0, &bytes);
+                let sea = math::mul(&vp, &math::translation(self.camera.pos[0], self.camera.pos[1], 0.0));
+                self.queue.write_buffer(
+                    &world.uniform,
+                    MAX_VISIBLE as u64 * INSTANCE_STRIDE,
+                    &frame_uniform(&sea, HORIZON_COLOR, FOG_START, FOG_END, horizon),
+                );
                 // El cielo se dibuja con su propio uniforme (solo usa color de niebla y horizonte).
                 self.queue.write_buffer(&self.frame_buffer, 0, &frame_uniform(&math::IDENTITY, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -908,6 +967,14 @@ impl Gpu {
                 pass.set_bind_group(0, &self.frame_bind_group, &[0]);
                 pass.draw(0..3, 0..1);
                 pass.set_pipeline(&self.mesh_pipeline);
+                // Mar: un plano enorme a nivel 0 centrado bajo la cámara.
+                pass.set_bind_group(0, &world.bind_group, &[(MAX_VISIBLE as u64 * INSTANCE_STRIDE) as u32]);
+                pass.set_vertex_buffer(0, world.water.vertices.slice(..));
+                pass.set_index_buffer(world.water.indices.slice(..), wgpu::IndexFormat::Uint32);
+                for b in &world.water.batches {
+                    pass.set_bind_group(1, &b.bind_group, &[]);
+                    pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                }
                 let mut current = i32::MIN;
                 for (j, &k) in self.visible.iter().enumerate() {
                     let id = world.flat[k].model;
