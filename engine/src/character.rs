@@ -15,11 +15,19 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+/// Skinning de una pieza del cuerpo: sus vértices en la malla unida, sus huesos (ids de hueso y matrices inversas propias).
+struct PartSkin {
+    start: usize,
+    skin: Skin,
+    ids: Vec<i32>,
+    inverse: Vec<math::Mat4>,
+}
+
 pub struct Character {
     /// Malla en reposo (todas las geometrías con skin juntas), lista para subir a la GPU.
     pub model: ShowModel,
     rig: Rig,
-    skin: Skin,
+    parts: Vec<PartSkin>,
     rest: Vec<[f32; 3]>,
     pub anims: Vec<Anim>,
     /// ¿Hay que invertir los cuaterniones del IFP? Se decide comparando con la pose de reposo.
@@ -119,13 +127,35 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         dffs.push((n.clone(), d, txd));
     }
     let using_parts = !dffs.is_empty();
+    // Las texturas de las piezas están repartidas en muchos TXD de player.img: se buscan los que traen lo que piden.
+    let needed: std::collections::HashSet<String> = dffs.iter().flat_map(|(_, d, _)| d.geometries.iter().flat_map(|g| g.materials.iter().filter_map(|m| m.texture.as_ref().map(|t| t.to_ascii_lowercase())))).collect();
+    let mut txd_store: Vec<Vec<u8>> = Vec::new();
+    let mut still_needed = needed.clone();
+    let mut order = imgs.names("player.img", ".txd");
+    let stems: Vec<String> = part_names.iter().map(|n| n.trim_end_matches(".dff").to_string()).collect();
+    order.sort_by_key(|n| (!stems.iter().any(|s| n.trim_end_matches(".txd") == s), n.clone()));
+    for n in order {
+        if still_needed.is_empty() {
+            break;
+        }
+        let Some((bytes, _)) = imgs.read(&n) else { continue };
+        let Ok(infos) = crate::txd::parse_txd(&bytes) else { continue };
+        let hits: Vec<String> = infos.iter().map(|i| i.name.to_ascii_lowercase()).filter(|t| still_needed.contains(t)).collect();
+        if !hits.is_empty() {
+            for h in hits {
+                still_needed.remove(&h);
+            }
+            txd_store.push(bytes);
+        }
+    }
     if !using_parts {
         dffs.push(("player.dff".into(), parsed.clone(), txd.clone()));
     }
     let mut parts = Vec::new();
-    let mut skins: Vec<&Skin> = Vec::new();
+    let mut part_skins: Vec<PartSkin> = Vec::new();
+    let mut total_verts = 0usize;
     for (label, d, t) in &dffs {
-        let sources: Vec<&[u8]> = t.as_deref().into_iter().collect();
+        let sources: Vec<&[u8]> = txd_store.iter().map(|v| v.as_slice()).chain(t.as_deref()).collect();
         let mut used: Vec<usize> = d.atomics.iter().map(|a| a.geometry as usize).collect();
         used.sort_unstable();
         used.dedup();
@@ -138,8 +168,11 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
             let tmp = Dff { atomics: vec![Atomic { frame: 0, geometry: 0 }], geometries: vec![g.clone()], ..Default::default() };
             if let Ok(m) = viewer::build_model(label, &tmp, &sources) {
                 if m.vertices.len() == g.positions.len() {
+                    let ids: Vec<i32> = d.frame_nodes.iter().map(|f| &f.hierarchy).find(|h| !h.is_empty()).cloned().unwrap_or_default().into_iter().take(skin.num_bones).collect();
+                    let inverse = skin.inverse.iter().take(ids.len()).map(rig::mat_from_16).collect();
+                    part_skins.push(PartSkin { start: total_verts, skin: skin.clone(), ids, inverse });
+                    total_verts += m.vertices.len();
                     parts.push(m);
-                    skins.push(skin);
                 }
             }
         }
@@ -147,12 +180,6 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
     if parts.is_empty() {
         return Err(format!("sin geometrias con skin utilizables (piezas buscadas: {})", if part_names.is_empty() { "ninguna encontrada".into() } else { part_names.join(" ") }));
     }
-    let skin = Skin {
-        num_bones: rig.bone_count(),
-        indices: skins.iter().flat_map(|s| s.indices.iter().copied()).collect(),
-        weights: skins.iter().flat_map(|s| s.weights.iter().copied()).collect(),
-        inverse: Vec::new(),
-    };
     let geoms = parts.len();
     let model = merge_models(parts).ok_or("sin partes")?;
     let rest: Vec<[f32; 3]> = model.vertices.iter().map(|v| v.pos).collect();
@@ -205,7 +232,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         },
     };
 
-    let mut c = Character { model, rig, skin, rest, anims, flip, ground_offset: 0.0, report };
+    let mut c = Character { model, rig, parts: part_skins, rest, anims, flip, ground_offset: 0.0, report };
     let mut out = Vec::new();
     c.pose_vertices(None, 0.0, &mut out);
     let min_z = out.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
@@ -221,8 +248,15 @@ impl Character {
     /// Posiciones de todos los vértices para la animación `anim` en el instante `t` (`None` = reposo).
     pub fn pose_vertices(&self, anim: Option<usize>, t: f32, out: &mut Vec<[f32; 3]>) {
         let pose = anim.and_then(|i| self.anims.get(i)).map(|a| (a, t, self.flip));
-        let bones = self.rig.bone_matrices(pose);
-        rig::skin_vertices(&self.rest, &self.skin, &bones, out);
+        let world = self.rig.world(pose);
+        out.clear();
+        let mut tmp = Vec::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            let end = self.parts.get(i + 1).map_or(self.rest.len(), |n| n.start);
+            let bones = self.rig.bone_matrices_for(&world, &p.ids, &p.inverse);
+            rig::skin_vertices(&self.rest[p.start..end], &p.skin, &bones, &mut tmp);
+            out.extend_from_slice(&tmp);
+        }
     }
 
     pub fn anim_duration(&self, anim: usize) -> f32 {

@@ -21,7 +21,7 @@ fn mat_from_rows(rot: [f32; 9], pos: [f32; 3]) -> Mat4 {
     [[rot[0], rot[1], rot[2], 0.0], [rot[3], rot[4], rot[5], 0.0], [rot[6], rot[7], rot[8], 0.0], [pos[0], pos[1], pos[2], 1.0]]
 }
 
-fn mat_from_16(s: &[f32; 16]) -> Mat4 {
+pub fn mat_from_16(s: &[f32; 16]) -> Mat4 {
     [[s[0], s[1], s[2], s[3]], [s[4], s[5], s[6], s[7]], [s[8], s[9], s[10], s[11]], [s[12], s[13], s[14], s[15]]]
 }
 
@@ -117,6 +117,20 @@ impl Rig {
     /// Matrices de los huesos (listas para multiplicar vértices en reposo). `pose`: animación, instante y si hay que
     /// invertir los cuaterniones del IFP. `None` = pose de reposo del archivo.
     pub fn bone_matrices(&self, pose: Option<(&Anim, f32, bool)>) -> Vec<Mat4> {
+        let world = self.world(pose);
+        self.bone_frames.iter().zip(&self.inverse).map(|(&fi, inv)| math::mul(&world[fi], inv)).collect()
+    }
+
+    /// Matrices de los huesos de OTRA malla (con su propio orden de huesos `ids` y sus matrices inversas) sobre este esqueleto.
+    pub fn bone_matrices_for(&self, world: &[Mat4], ids: &[i32], inverse: &[Mat4]) -> Vec<Mat4> {
+        ids.iter().zip(inverse).map(|(id, inv)| match self.frame_of_bone_id.get(id) {
+            Some(&fi) => math::mul(&world[fi], inv),
+            None => math::IDENTITY,
+        }).collect()
+    }
+
+    /// Transformación al mundo de cada frame para la pose dada (o la de reposo).
+    pub fn world(&self, pose: Option<(&Anim, f32, bool)>) -> Vec<Mat4> {
         let n = self.frames.len();
         // Rotación y traslación animadas por frame.
         let mut anim_local: Vec<Option<([f32; 4], Option<[f32; 3]>)>> = vec![None; n];
@@ -141,7 +155,7 @@ impl Rig {
             let w = if f.parent >= 0 && (f.parent as usize) < i { math::mul(&world[f.parent as usize], &local) } else { local };
             world.push(w);
         }
-        self.bone_frames.iter().zip(&self.inverse).map(|(&fi, inv)| math::mul(&world[fi], inv)).collect()
+        world
     }
 
     /// Error medio (grados) entre el primer fotograma de las animaciones y la pose de reposo, con y sin invertir los

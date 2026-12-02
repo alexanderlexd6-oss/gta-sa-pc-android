@@ -17,6 +17,8 @@ pub struct CollisionMesh {
     pub boxes: Vec<([f32; 3], [f32; 3])>,
     pub bound_center: [f32; 3],
     pub bound_radius: f32,
+    /// Caja mínima que contiene todo (espacio local del objeto).
+    pub bbox: ([f32; 3], [f32; 3]),
 }
 
 impl CollisionMesh {
@@ -45,7 +47,7 @@ impl CollisionMesh {
         } else {
             ([0.0; 3], 0.0)
         };
-        Self { name: m.name.clone(), vertices: m.vertices.clone(), triangles: m.triangles.clone(), boxes: m.boxes.clone(), bound_center: center, bound_radius: radius }
+        Self { name: m.name.clone(), vertices: m.vertices.clone(), triangles: m.triangles.clone(), boxes: m.boxes.clone(), bound_center: center, bound_radius: radius, bbox: if any { (lo, hi) } else { ([0.0; 3], [0.0; 3]) } }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -204,6 +206,11 @@ fn hit_instance(mesh: &CollisionMesh, inst: &Placed, o: [f32; 3], d: [f32; 3], m
 
     let lo = rot_inv(sub(o, inst.pos));
     let ld = rot_inv(d);
+    // Si el rayo no toca ni la caja que lo contiene todo, se evita recorrer miles de triángulos.
+    match ray_box(lo, ld, mesh.bbox.0, mesh.bbox.1) {
+        Some(t) if t <= max_t => {}
+        _ => return None,
+    }
     let mut best_t: Option<f32> = None;
     let mut consider = |t: f32| {
         if t <= max_t && best_t.map_or(true, |b| t < b) {
