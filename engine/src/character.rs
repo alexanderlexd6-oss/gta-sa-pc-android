@@ -273,6 +273,30 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
     };
 
     let mut c = Character { model, rig, parts: part_skins, rest, anims, flip, ground_offset: 0.0, report };
+    // Comprobación: en reposo cada pieza debe quedar donde está en el archivo. Si no, se prueban los huesos del esqueleto.
+    let world = c.rig.world(None);
+    let mut dev_text = Vec::new();
+    for i in 0..c.parts.len() {
+        let start = c.parts[i].start;
+        let end = c.parts.get(i + 1).map_or(c.rest.len(), |n| n.start);
+        let deviation = |ids: &[i32], inv: &[math::Mat4]| -> f32 {
+            let bones = c.rig.bone_matrices_for(&world, ids, inv);
+            let mut tmp = Vec::new();
+            rig::skin_vertices(&c.rest[start..end], &c.parts[i].skin, &bones, &mut tmp);
+            tmp.iter().zip(&c.rest[start..end]).map(|(a, b)| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()).fold(0.0f32, f32::max)
+        };
+        let own = deviation(&c.parts[i].ids, &c.parts[i].inverse);
+        let alt = deviation(c.rig.bone_ids(), c.rig.inverses());
+        let used = if alt + 1e-4 < own {
+            c.parts[i].ids = c.rig.bone_ids().to_vec();
+            c.parts[i].inverse = c.rig.inverses().to_vec();
+            alt
+        } else {
+            own
+        };
+        dev_text.push(format!("{} {:.2}{}", c.parts[i].label.to_ascii_uppercase(), used, if alt + 1e-4 < own { "*" } else { "" }));
+    }
+    c.report.push(format!("CJ DESVIO EN REPOSO (M, * = HUESOS DEL ESQUELETO): {}", dev_text.join(" ")));
     let mut out = Vec::new();
     c.pose_vertices(None, 0.0, &mut out);
     let min_z = out.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
@@ -283,7 +307,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
 impl Character {
     /// Líneas cortas del informe de CJ para ver en el mapa (piezas, vértices, texturas que faltan).
     pub fn summary(&self) -> Vec<String> {
-        self.report.iter().filter(|l| l.starts_with("CJ") || l.starts_with("ANIMACIONES")).take(7).cloned().collect()
+        self.report.iter().filter(|l| l.starts_with("CJ:") || l.starts_with("CJ DESVIO") || l.starts_with("CJ TEXTURAS ASUMIDAS") || l.starts_with("ANIMACIONES:")).cloned().collect()
     }
 
     pub fn find_anim(&self, name: &str) -> Option<usize> {

@@ -147,7 +147,20 @@ impl Rig {
         let mut anim_local: Vec<Option<([f32; 4], Option<[f32; 3]>)>> = vec![None; n];
         if let Some((anim, t, flip)) = pose {
             for node in &anim.nodes {
-                if let (Some(&fi), Some((q, p))) = (self.frame_of_bone_id.get(&node.bone_id), sample(&node.keys, t)) {
+                if let (Some(&fi), Some((q, mut p))) = (self.frame_of_bone_id.get(&node.bone_id), sample(&node.keys, t)) {
+                    // Movimiento de raíz: en las animaciones de caminar/correr los primeros huesos (raíz y pelvis) avanzan
+                    // con el paso. El juego se encarga de mover al personaje, así que aquí se quita ese avance horizontal
+                    // (la deriva lineal a lo largo del ciclo) y se conserva el balanceo.
+                    if self.ids.iter().take(2).any(|id| *id == node.bone_id) {
+                        if let (Some(pp), Some(first), Some(last)) = (p.as_mut(), node.keys.first().and_then(|k| k.pos), node.keys.last().and_then(|k| k.pos)) {
+                            let dur = node.keys.last().map_or(0.0, |k| k.time);
+                            if dur > 1e-6 {
+                                let frac = t.rem_euclid(dur) / dur;
+                                pp[0] -= (last[0] - first[0]) * frac;
+                                pp[1] -= (last[1] - first[1]) * frac;
+                            }
+                        }
+                    }
                     anim_local[fi] = Some((if flip { conj(q) } else { q }, p));
                 }
             }
@@ -270,6 +283,25 @@ mod tests {
         assert!((out[0][0] - 1.0).abs() < 1e-4 && (out[0][1] - 1.5).abs() < 1e-4, "{out:?}");
         // El vértice 1 depende solo de la raíz: no se mueve.
         assert!((out[1][2] - 1.0).abs() < 1e-5 && out[1][0].abs() < 1e-5);
+    }
+
+    #[test]
+    fn root_forward_motion_is_removed_but_vertical_bob_stays() {
+        let d = arm();
+        let (rig, gi) = Rig::new(&d).unwrap();
+        // La raíz (hueso 0) avanza 4 m en X a lo largo de 2 s y sube y baja 0.2 m en Z.
+        let key = |t: f32, x: f32, z: f32| Key { time: t, rot: [0.0, 0.0, 0.0, 1.0], pos: Some([x, 0.0, z]) };
+        let a = Anim { name: "walk".into(), nodes: vec![Node { name: "Root".into(), bone_id: 0, keys: vec![key(0.0, 0.0, 0.0), key(1.0, 2.0, 0.2), key(2.0, 4.0, 0.0)] }], duration: 2.0 };
+        let g = &d.geometries[gi];
+        let at = |t: f32| {
+            let bones = rig.bone_matrices(Some((&a, t, false)));
+            let mut out = Vec::new();
+            skin_vertices(&g.positions, g.skin.as_ref().unwrap(), &bones, &mut out);
+            out[1]
+        };
+        let (p0, p1, p2) = (at(0.0), at(1.0), at(1.9));
+        assert!((p0[0] - p1[0]).abs() < 1e-4 && (p0[0] - p2[0]).abs() < 1e-4, "no avanza: {p0:?} {p1:?} {p2:?}");
+        assert!((p1[2] - p0[2] - 0.2).abs() < 1e-4, "el balanceo vertical se conserva");
     }
 
     #[test]
