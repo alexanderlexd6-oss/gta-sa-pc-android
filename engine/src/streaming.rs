@@ -27,6 +27,32 @@ pub const CELL_SIZE: f32 = 100.0;
 pub const LOAD_RADIUS: f32 = 450.0;
 /// ...y se descartan las que quedan más lejos que esta (mayor, para que no entren y salgan sin parar).
 pub const UNLOAD_RADIUS: f32 = 600.0;
+/// Los modelos de baja calidad (LOD) se cargan mucho más lejos, para ver la ciudad a lo lejos.
+pub const LOD_LOAD_RADIUS: f32 = 1800.0;
+pub const LOD_UNLOAD_RADIUS: f32 = 2200.0;
+/// Un LOD no se dibuja si queda entero más cerca que esto (ahí ya están los modelos detallados).
+pub const LOD_MIN_DIST: f32 = 280.0;
+
+/// Las celdas de LOD comparten el tipo `Cell` con las detalladas; para no confundirlas llevan el eje X
+/// desplazado (las coordenadas reales de celda van de -30 a 30).
+const LOD_KEY_OFFSET: i32 = 1_000_000;
+
+pub fn lod_key(c: Cell) -> Cell {
+    (c.0 + LOD_KEY_OFFSET, c.1)
+}
+
+pub fn is_lod_key(c: Cell) -> bool {
+    c.0 >= LOD_KEY_OFFSET / 2
+}
+
+/// Celda real (sin desplazamiento) de una clave de celda.
+pub fn base_cell(c: Cell) -> Cell {
+    if is_lod_key(c) {
+        (c.0 - LOD_KEY_OFFSET, c.1)
+    } else {
+        c
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamModel {
@@ -46,6 +72,8 @@ pub struct StreamInstance {
     /// Cuaternión tal como viene en el IPL.
     pub rot: [f32; 4],
     pub draw_dist: f32,
+    /// Distancia mínima de dibujo (0 para modelos detallados, `LOD_MIN_DIST` para los LOD).
+    pub min_dist: f32,
 }
 
 #[derive(Debug)]
@@ -69,6 +97,7 @@ pub fn cell_of(x: f32, y: f32) -> Cell {
 
 /// Distancia (en el plano) de un punto al rectángulo de una celda; 0 si está dentro.
 pub fn cell_distance(c: Cell, x: f32, y: f32) -> f32 {
+    let c = base_cell(c);
     let (x0, y0) = (c.0 as f32 * CELL_SIZE, c.1 as f32 * CELL_SIZE);
     let dx = (x0 - x).max(0.0).max(x - (x0 + CELL_SIZE));
     let dy = (y0 - y).max(0.0).max(y - (y0 + CELL_SIZE));
@@ -176,6 +205,8 @@ struct CellInst {
 pub struct Streamer {
     defs: HashMap<i32, ObjDef>,
     cells: HashMap<Cell, Vec<CellInst>>,
+    /// Instancias de modelos LOD, por celda real.
+    lod_cells: HashMap<Cell, Vec<CellInst>>,
     reader: BufReader<File>,
     dffs: HashMap<String, ImgEntry>,
     txds: HashMap<String, ImgEntry>,
@@ -198,12 +229,11 @@ impl Streamer {
     pub fn new(game_dir: &Path) -> Result<Self, String> {
         let w = world::load_world(game_dir)?;
         let mut cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
+        let mut lod_cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
         for i in w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| i.interior == 0) {
             let Some(d) = w.defs.get(&i.id) else { continue };
-            if d.model.to_ascii_lowercase().starts_with("lod") {
-                continue;
-            }
-            cells.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot });
+            let target = if d.model.to_ascii_lowercase().starts_with("lod") { &mut lod_cells } else { &mut cells };
+            target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot });
         }
         let img_path = find_ci(game_dir, "models/gta3.img").ok_or("no se encontro models/gta3.img")?;
         let mut reader = BufReader::new(File::open(&img_path).map_err(|e| e.to_string())?);
@@ -223,6 +253,7 @@ impl Streamer {
         Ok(Self {
             defs: w.defs,
             cells,
+            lod_cells,
             reader,
             dffs,
             txds,
@@ -244,14 +275,15 @@ impl Streamer {
     /// Un paso: descarta las celdas que sobran y carga, como mucho, una celda nueva. `false` si no había nada que hacer.
     pub fn step(&mut self, cam: [f32; 2], out: &mut Vec<StreamMsg>) -> bool {
         let loaded = self.res.loaded_cells();
-        let cells = &self.cells;
-        let (unload, load) = plan(&loaded, &|c| cells.contains_key(&c), cam, LOAD_RADIUS, UNLOAD_RADIUS);
+        let detail_loaded: HashSet<Cell> = loaded.iter().copied().filter(|c| !is_lod_key(*c)).collect();
+        let lod_loaded: HashSet<Cell> = loaded.iter().copied().filter(|c| is_lod_key(*c)).map(base_cell).collect();
+        let (cells, lod_cells) = (&self.cells, &self.lod_cells);
+        let (unload_d, load_d) = plan(&detail_loaded, &|c| cells.contains_key(&c), cam, LOAD_RADIUS, UNLOAD_RADIUS);
+        let (unload_l, load_l) = plan(&lod_loaded, &|c| lod_cells.contains_key(&c), cam, LOD_LOAD_RADIUS, LOD_UNLOAD_RADIUS);
+        let unload: Vec<Cell> = unload_d.into_iter().chain(unload_l.into_iter().map(lod_key)).collect();
         let mut worked = false;
         for c in unload {
             let (models, images) = self.res.remove_cell(c);
-            for m in &models {
-                self.failed.remove(m); // por si fallaba por falta de memoria o lectura: se reintenta si vuelve
-            }
             for i in &images {
                 if let Some(k) = self.image_keys.remove(i) {
                     self.image_ids.remove(&k);
@@ -266,8 +298,12 @@ impl Streamer {
             }
             worked = true;
         }
-        if let Some(c) = load {
+        // Primero lo detallado y cercano; los LOD lejanos cuando no queda nada más por cargar.
+        if let Some(c) = load_d {
             self.load_cell(c, out);
+            worked = true;
+        } else if let Some(c) = load_l {
+            self.load_cell(lod_key(c), out);
             worked = true;
         }
         worked
@@ -332,7 +368,9 @@ impl Streamer {
     }
 
     fn load_cell(&mut self, cell: Cell, out: &mut Vec<StreamMsg>) {
-        let insts: Vec<(i32, [f32; 3], [f32; 4])> = self.cells.get(&cell).map(|v| v.iter().map(|i| (i.id, i.pos, i.rot)).collect()).unwrap_or_default();
+        let lod = is_lod_key(cell);
+        let source = if lod { &self.lod_cells } else { &self.cells };
+        let insts: Vec<(i32, [f32; 3], [f32; 4])> = source.get(&base_cell(cell)).map(|v| v.iter().map(|i| (i.id, i.pos, i.rot)).collect()).unwrap_or_default();
         let (mut new_models, mut new_images, mut instances, mut used) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (id, pos, rot) in insts {
             if self.failed.contains(&id) {
@@ -354,7 +392,7 @@ impl Streamer {
             }
             let draw_dist = self.defs.get(&id).map(|d| d.draw_dist).filter(|d| *d > 0.0).unwrap_or(DEFAULT_DRAW_DIST);
             used.push(id);
-            instances.push(StreamInstance { model: id, pos, rot, draw_dist });
+            instances.push(StreamInstance { model: id, pos, rot, draw_dist, min_dist: if lod { LOD_MIN_DIST } else { 0.0 } });
         }
         self.res.add_cell(cell, used);
         if !new_images.is_empty() {
@@ -490,5 +528,27 @@ mod tests {
         assert!(m.is_empty(), "sigue en la otra celda");
         let (m, i) = r.remove_cell((0, 1));
         assert_eq!((m, i), (vec![7], vec![1]));
+    }
+
+    #[test]
+    fn lod_keys_do_not_collide_with_detail_cells() {
+        assert_ne!(lod_key((3, -4)), (3, -4));
+        assert!(is_lod_key(lod_key((-30, 30))) && !is_lod_key((-30, 30)) && !is_lod_key((30, 30)));
+        assert_eq!(base_cell(lod_key((-7, 12))), (-7, 12));
+        assert_eq!(base_cell((5, 5)), (5, 5));
+        assert_eq!(cell_distance(lod_key((1, 0)), 50.0, 50.0), 50.0, "la distancia usa la celda real");
+    }
+
+    #[test]
+    fn lod_cells_are_loaded_much_farther_than_detail_cells() {
+        let everything = |_c: Cell| true;
+        let cam = [50.0, 50.0];
+        let far = (12, 0); // a ~1150 m
+        let (_, detail) = plan(&[far].into_iter().collect(), &|c| c == (13, 0), cam, LOAD_RADIUS, UNLOAD_RADIUS);
+        assert!(detail.is_none(), "una celda detallada a 1200 m no se carga");
+        let (_, lod) = plan(&HashSet::new(), &|c| c == (13, 0), cam, LOD_LOAD_RADIUS, LOD_UNLOAD_RADIUS);
+        assert_eq!(lod, Some((13, 0)), "pero un LOD a 1200 m si");
+        let (unload, _) = plan(&[(30, 0)].into_iter().collect(), &everything, cam, LOD_LOAD_RADIUS, LOD_UNLOAD_RADIUS);
+        assert_eq!(unload, vec![(30, 0)]);
     }
 }

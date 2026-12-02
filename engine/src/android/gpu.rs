@@ -17,25 +17,41 @@ use winit::window::Window;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const MESH_SHADER: &str = r#"
-struct FrameU { mvp: mat4x4<f32> };
+// Uniforme por instancia: matriz, color de niebla (rgb), parámetros (inicio, fin, horizonte, 0).
+struct FrameU { mvp: mat4x4<f32>, fog_color: vec4<f32>, fog: vec4<f32> };
 @group(0) @binding(0) var<uniform> frame_u: FrameU;
 struct MatU { tint: vec4<f32> };
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(1) @binding(2) var<uniform> matu: MatU;
 struct VIn { @location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32> };
-struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32>, @location(2) depth: f32 };
 @vertex fn vs_mesh(v: VIn) -> VOut {
     var o: VOut;
     o.p = frame_u.mvp * vec4<f32>(v.pos, 1.0);
     o.uv = v.uv;
     o.color = v.color;
+    o.depth = o.p.w;
     return o;
 }
 @fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
     if (c.a < 0.1) { discard; }
-    return vec4<f32>(c.rgb, 1.0);
+    let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
+    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), 1.0);
+}
+struct SkyOut { @builtin(position) p: vec4<f32>, @location(0) ndc_y: f32 };
+@vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var o: SkyOut;
+    o.p = vec4<f32>(p[i], 0.0, 1.0);
+    o.ndc_y = p[i].y;
+    return o;
+}
+@fragment fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    let t = clamp((in.ndc_y - frame_u.fog.z) * 0.8, 0.0, 1.0);
+    let zenith = vec3<f32>(0.22, 0.42, 0.85);
+    return vec4<f32>(mix(frame_u.fog_color.rgb, zenith, sqrt(t)), 1.0);
 }
 "#;
 
@@ -138,7 +154,7 @@ fn gpu_instance(world: &GpuWorld, i: &StreamInstance) -> Option<(GpuInst, Cullab
     let matrix = math::placement(i.pos, i.rot);
     let c = m.bound_center;
     let w = math::transform(&matrix, [c[0], c[1], c[2], 1.0]);
-    let cull = Cullable { center: [w[0], w[1], w[2]], radius: m.bound_radius, max_dist: i.draw_dist };
+    let cull = Cullable { center: [w[0], w[1], w[2]], radius: m.bound_radius, max_dist: i.draw_dist, min_dist: i.min_dist };
     Some((GpuInst { model: i.model, matrix }, cull))
 }
 
@@ -166,6 +182,21 @@ fn create_rgba_texture(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u3
 
 /// Separación entre las matrices de cada instancia en el búfer uniforme (offset dinámico; 256 vale en cualquier GPU).
 const INSTANCE_STRIDE: u64 = 256;
+
+/// Tamaño útil del uniforme por fotograma: matriz (64) + color de niebla (16) + parámetros (16).
+const FRAME_UNIFORM_BYTES: usize = 96;
+/// Color del horizonte y de la niebla del mapa.
+const HORIZON_COLOR: [f32; 3] = [0.70, 0.80, 0.92];
+const FOG_START: f32 = 250.0;
+const FOG_END: f32 = 1900.0;
+const FAR_PLANE: f32 = 2500.0;
+
+/// Bytes del uniforme por fotograma. `horizon` es la altura (en coordenadas de pantalla -1..1) de la línea del horizonte.
+fn frame_uniform(mvp: &math::Mat4, fog_color: [f32; 3], fog_start: f32, fog_end: f32, horizon: f32) -> Vec<u8> {
+    let mut f = math::to_array(mvp).to_vec();
+    f.extend_from_slice(&[fog_color[0], fog_color[1], fog_color[2], 1.0, fog_start, fog_end, horizon, 0.0]);
+    f32_bytes(&f)
+}
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -198,6 +229,7 @@ pub struct Gpu {
     overlay: Option<Overlay>,
     // Visor 3D
     mesh_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     mesh_sampler: wgpu::Sampler,
     frame_layout: wgpu::BindGroupLayout,
@@ -328,8 +360,8 @@ impl Gpu {
             label: Some("frame-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(64) },
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(FRAME_UNIFORM_BYTES as u64) },
                 count: None,
             }],
         });
@@ -400,6 +432,33 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky-layout"),
+            bind_group_layouts: &[&frame_layout],
+            push_constant_ranges: &[],
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky-pipeline"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState { module: &mesh_shader, entry_point: "vs_sky", compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: "fs_sky",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         let mesh_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -409,7 +468,7 @@ impl Gpu {
         });
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame-uniform"),
-            size: 64,
+            size: FRAME_UNIFORM_BYTES as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -418,7 +477,7 @@ impl Gpu {
             layout: &frame_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &frame_buffer, offset: 0, size: wgpu::BufferSize::new(64) }),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &frame_buffer, offset: 0, size: wgpu::BufferSize::new(FRAME_UNIFORM_BYTES as u64) }),
             }],
         });
         let depth_view = make_depth(&device, config.width, config.height);
@@ -426,6 +485,7 @@ impl Gpu {
 
         Ok(Self {
             mesh_error,
+            sky_pipeline,
             mesh_pipeline,
             material_layout,
             mesh_sampler,
@@ -658,7 +718,7 @@ impl Gpu {
             layout: &self.frame_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: wgpu::BufferSize::new(64) }),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: wgpu::BufferSize::new(FRAME_UNIFORM_BYTES as u64) }),
             }],
         });
         let white = create_rgba_texture(&self.device, &self.queue, 1, 1, &[255, 255, 255, 255]);
@@ -809,7 +869,10 @@ impl Gpu {
         if draw_map {
             if let Some(world) = &self.world {
                 let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-                let vp = math::mul(&math::perspective(0.9, aspect, 0.5, 900.0), &self.camera.view());
+                let fovy = 0.9f32;
+                let vp = math::mul(&math::perspective(fovy, aspect, 1.0, FAR_PLANE), &self.camera.view());
+                // Altura de la línea del horizonte en pantalla (mirar hacia arriba la baja).
+                let horizon = (-self.camera.pitch.tan() / (fovy * 0.5).tan()).clamp(-6.0, 6.0);
                 // Solo se dibuja lo que está dentro de la pantalla y a menos de su distancia de dibujo.
                 frustum::cull(&world.cull, self.camera.pos, &Frustum::from_view_proj(&vp), &mut self.visible);
                 self.visible.truncate(MAX_VISIBLE);
@@ -818,16 +881,18 @@ impl Gpu {
                 for (j, &k) in self.visible.iter().enumerate() {
                     let mvp = math::mul(&vp, &world.flat[k].matrix);
                     let at = j * INSTANCE_STRIDE as usize;
-                    bytes[at..at + 64].copy_from_slice(&f32_bytes(&math::to_array(&mvp)));
+                    bytes[at..at + FRAME_UNIFORM_BYTES].copy_from_slice(&frame_uniform(&mvp, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 }
                 self.queue.write_buffer(&world.uniform, 0, &bytes);
+                // El cielo se dibuja con su propio uniforme (solo usa color de niebla y horizonte).
+                self.queue.write_buffer(&self.frame_buffer, 0, &frame_uniform(&math::IDENTITY, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("map-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.45, g: 0.65, b: 0.9, a: 1.0 }),
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.70, g: 0.80, b: 0.92, a: 1.0 }),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -839,6 +904,9 @@ impl Gpu {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(0, &self.frame_bind_group, &[0]);
+                pass.draw(0..3, 0..1);
                 pass.set_pipeline(&self.mesh_pipeline);
                 let mut current = i32::MIN;
                 for (j, &k) in self.visible.iter().enumerate() {
@@ -866,7 +934,7 @@ impl Gpu {
                 let cam = math::look_at([0.0, -dist, dist * 0.45], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
                 let model = math::mul(&math::rotation_z(t * 0.6), &math::translation(-m.center[0], -m.center[1], -m.center[2]));
                 let mvp = math::mul(&math::mul(&proj, &cam), &model);
-                self.queue.write_buffer(&self.frame_buffer, 0, &f32_bytes(&math::to_array(&mvp)));
+                self.queue.write_buffer(&self.frame_buffer, 0, &frame_uniform(&mvp, [0.0; 3], 1.0e9, 2.0e9, -10.0));
             }
             if let Some(m) = &self.mesh {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

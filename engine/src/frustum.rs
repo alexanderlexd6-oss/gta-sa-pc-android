@@ -37,6 +37,9 @@ pub struct Cullable {
     pub center: [f32; 3],
     pub radius: f32,
     pub max_dist: f32,
+    /// Distancia mínima: el objeto no se dibuja si queda entero más cerca que esto (lo usan los modelos de
+    /// baja calidad para no solaparse con los detallados). 0 = sin límite.
+    pub min_dist: f32,
 }
 
 /// Rellena `out` con los índices de los objetos visibles (en el mismo orden que `items`).
@@ -45,7 +48,7 @@ pub fn cull(items: &[Cullable], eye: [f32; 3], frustum: &Frustum, out: &mut Vec<
     for (i, it) in items.iter().enumerate() {
         let d = [it.center[0] - eye[0], it.center[1] - eye[1], it.center[2] - eye[2]];
         let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if dist - it.radius <= it.max_dist && frustum.sphere_visible(it.center, it.radius) {
+        if dist - it.radius <= it.max_dist && dist + it.radius >= it.min_dist && frustum.sphere_visible(it.center, it.radius) {
             out.push(i);
         }
     }
@@ -86,14 +89,16 @@ mod tests {
     fn cull_applies_frustum_and_draw_distance() {
         let f = frustum_looking_x();
         let items = [
-            Cullable { center: [50.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0 },  // visible
-            Cullable { center: [-50.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0 }, // detras
-            Cullable { center: [200.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0 }, // demasiado lejos
-            Cullable { center: [200.0, 0.0, 0.0], radius: 150.0, max_dist: 100.0 }, // grande: su borde esta a 50
-            Cullable { center: [60.0, 5.0, 2.0], radius: 3.0, max_dist: 300.0 },  // visible
+            Cullable { center: [50.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0, min_dist: 0.0 },  // visible
+            Cullable { center: [-50.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0, min_dist: 0.0 }, // detras
+            Cullable { center: [200.0, 0.0, 0.0], radius: 1.0, max_dist: 100.0, min_dist: 0.0 }, // demasiado lejos
+            Cullable { center: [200.0, 0.0, 0.0], radius: 150.0, max_dist: 100.0, min_dist: 0.0 }, // grande: su borde esta a 50
+            Cullable { center: [60.0, 5.0, 2.0], radius: 3.0, max_dist: 300.0, min_dist: 0.0 },  // visible
+            Cullable { center: [60.0, 0.0, 0.0], radius: 3.0, max_dist: 300.0, min_dist: 100.0 }, // lejano (LOD): demasiado cerca
+            Cullable { center: [150.0, 0.0, 0.0], radius: 3.0, max_dist: 300.0, min_dist: 100.0 }, // lejano (LOD): a buena distancia
         ];
         let mut out = vec![99];
         cull(&items, [0.0; 3], &f, &mut out);
-        assert_eq!(out, vec![0, 3, 4]);
+        assert_eq!(out, vec![0, 3, 4, 6]);
     }
 }
