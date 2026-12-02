@@ -29,6 +29,8 @@ pub const CELL_SIZE: f32 = 100.0;
 pub const LOAD_RADIUS: f32 = 450.0;
 /// ...y se descartan las que quedan más lejos que esta (mayor, para que no entren y salgan sin parar).
 pub const UNLOAD_RADIUS: f32 = 600.0;
+/// Alcance máximo que se le reconoce a una celda por tener objetos grandes (metros).
+pub const MAX_REACH: f32 = 400.0;
 /// Los modelos de baja calidad (LOD) se cargan mucho más lejos, para ver la ciudad a lo lejos.
 pub const LOD_LOAD_RADIUS: f32 = 1800.0;
 pub const LOD_UNLOAD_RADIUS: f32 = 2200.0;
@@ -112,9 +114,16 @@ pub fn cell_distance(c: Cell, x: f32, y: f32) -> f32 {
 
 /// Decide qué hacer: celdas cargadas que ya sobran y, como mucho, la celda más cercana pendiente de cargar.
 pub fn plan(loaded: &HashSet<Cell>, has_content: &dyn Fn(Cell) -> bool, cam: [f32; 2], load_r: f32, unload_r: f32) -> (Vec<Cell>, Option<Cell>) {
-    let unload: Vec<Cell> = loaded.iter().copied().filter(|&c| cell_distance(c, cam[0], cam[1]) > unload_r).collect();
+    plan_reach(loaded, has_content, &|_| 0.0, cam, load_r, unload_r)
+}
+
+/// Como `plan`, pero cada celda tiene un "alcance": lo que sobresale de ella su objeto más grande (un trozo de
+/// terreno de 300 m con el centro en una celda lejana sigue estando cerca de la cámara). La distancia se reduce en ese alcance.
+pub fn plan_reach(loaded: &HashSet<Cell>, has_content: &dyn Fn(Cell) -> bool, reach: &dyn Fn(Cell) -> f32, cam: [f32; 2], load_r: f32, unload_r: f32) -> (Vec<Cell>, Option<Cell>) {
+    let dist = |c: Cell| (cell_distance(c, cam[0], cam[1]) - reach(c)).max(0.0);
+    let unload: Vec<Cell> = loaded.iter().copied().filter(|&c| dist(c) > unload_r).collect();
     let (cx, cy) = cell_of(cam[0], cam[1]);
-    let span = (load_r / CELL_SIZE).ceil() as i32 + 1;
+    let span = ((load_r + MAX_REACH) / CELL_SIZE).ceil() as i32 + 1;
     let mut best: Option<(f32, Cell)> = None;
     for dx in -span..=span {
         for dy in -span..=span {
@@ -122,7 +131,7 @@ pub fn plan(loaded: &HashSet<Cell>, has_content: &dyn Fn(Cell) -> bool, cam: [f3
             if loaded.contains(&c) || !has_content(c) {
                 continue;
             }
-            let d = cell_distance(c, cam[0], cam[1]);
+            let d = dist(c);
             if d <= load_r && best.map_or(true, |(bd, _)| d < bd) {
                 best = Some((d, c));
             }
@@ -218,6 +227,8 @@ pub struct Streamer {
     txds: HashMap<String, ImgEntry>,
     /// Modelos de colisión de todos los .col de gta3.img: nombre del modelo -> (archivo, posición dentro).
     cols: HashMap<String, (ImgEntry, col::ColEntry)>,
+    /// Alcance de cada celda detallada (radio del objeto más grande que tiene, según su colisión).
+    reach: HashMap<Cell, f32>,
     col_cache: HashMap<String, Vec<u8>>,
     res: Residency,
     failed: HashSet<i32>,
@@ -253,6 +264,7 @@ impl Streamer {
         let entries = img::read_directory(&mut reader).map_err(|e| e.to_string())?;
         let (mut dffs, mut txds) = (HashMap::new(), HashMap::new());
         let mut cols = HashMap::new();
+        let mut radius: HashMap<String, f32> = HashMap::new();
         for e in entries {
             match e.extension().as_deref() {
                 Some("dff") => {
@@ -264,11 +276,20 @@ impl Streamer {
                 Some("col") if e.size < 8 * 1024 * 1024 => {
                     if let Ok(bytes) = img::read_entry(&mut reader, &e) {
                         for ce in col::index_col_file(&bytes) {
+                            let r = bytes.get(ce.start + 32..ce.start + 36).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).filter(|r| r.is_finite() && *r > 0.0);
+                            radius.insert(ce.name.to_ascii_lowercase(), r.unwrap_or(0.0).min(MAX_REACH));
                             cols.insert(ce.name.to_ascii_lowercase(), (e.clone(), ce));
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        let mut reach: HashMap<Cell, f32> = HashMap::new();
+        for (cell, list) in &cells {
+            let r = list.iter().filter_map(|i| w.defs.get(&i.id)).filter_map(|d| radius.get(&d.model.to_ascii_lowercase())).fold(0.0f32, |a, b| a.max(*b));
+            if r > CELL_SIZE {
+                reach.insert(*cell, r - CELL_SIZE * 0.5);
             }
         }
         Ok(Self {
@@ -279,6 +300,7 @@ impl Streamer {
             dffs,
             txds,
             cols,
+            reach,
             col_cache: HashMap::new(),
             res: Residency::default(),
             failed: HashSet::new(),
@@ -303,8 +325,8 @@ impl Streamer {
         let loaded = self.res.loaded_cells();
         let detail_loaded: HashSet<Cell> = loaded.iter().copied().filter(|c| !is_lod_key(*c)).collect();
         let lod_loaded: HashSet<Cell> = loaded.iter().copied().filter(|c| is_lod_key(*c)).map(base_cell).collect();
-        let (cells, lod_cells) = (&self.cells, &self.lod_cells);
-        let (unload_d, load_d) = plan(&detail_loaded, &|c| cells.contains_key(&c), cam, LOAD_RADIUS, UNLOAD_RADIUS);
+        let (cells, lod_cells, reach) = (&self.cells, &self.lod_cells, &self.reach);
+        let (unload_d, load_d) = plan_reach(&detail_loaded, &|c| cells.contains_key(&c), &|c| reach.get(&c).copied().unwrap_or(0.0), cam, LOAD_RADIUS, UNLOAD_RADIUS);
         let (unload_l, load_l) = plan(&lod_loaded, &|c| lod_cells.contains_key(&c), cam, LOD_LOAD_RADIUS, LOD_UNLOAD_RADIUS);
         let unload: Vec<Cell> = unload_d.into_iter().chain(unload_l.into_iter().map(lod_key)).collect();
         let mut worked = false;
@@ -618,6 +640,19 @@ mod tests {
         assert!(m.is_empty(), "sigue en la otra celda");
         let (m, i) = r.remove_cell((0, 1));
         assert_eq!((m, i), (vec![7], vec![1]));
+    }
+
+    #[test]
+    fn big_objects_make_their_cell_load_from_farther_away() {
+        let cam = [0.0, 0.0];
+        let has = |c: Cell| c == (10, 0);
+        let none = HashSet::new();
+        assert_eq!(plan_reach(&none, &has, &|_| 0.0, cam, 450.0, 600.0).1, None, "a 1000 m no se carga");
+        assert_eq!(plan_reach(&none, &has, &|_| 600.0, cam, 450.0, 600.0).1, Some((10, 0)), "con un objeto grande de alcance si");
+        let mut loaded = HashSet::new();
+        loaded.insert((10, 0));
+        assert!(plan_reach(&loaded, &has, &|_| 450.0, cam, 450.0, 600.0).0.is_empty());
+        assert_eq!(plan_reach(&loaded, &has, &|_| 0.0, cam, 450.0, 600.0).0, vec![(10, 0)]);
     }
 
     #[test]
