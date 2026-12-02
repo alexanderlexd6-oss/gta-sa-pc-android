@@ -5,16 +5,19 @@
 
 pub mod assets;
 pub mod camera;
+pub mod character;
 pub mod col;
 pub mod dff;
 pub mod frustum;
 pub mod game;
+pub mod ifp;
 pub mod img;
 pub mod mapscene;
 pub mod math;
 pub mod paths;
 pub mod physics;
 pub mod pixels;
+pub mod rig;
 pub mod screen;
 pub mod streaming;
 pub mod text;

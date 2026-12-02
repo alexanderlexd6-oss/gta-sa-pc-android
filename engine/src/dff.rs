@@ -23,6 +23,9 @@ pub const CHUNK_GEOMETRY: u32 = 0x0F;
 pub const CHUNK_CLUMP: u32 = 0x10;
 pub const CHUNK_ATOMIC: u32 = 0x14;
 pub const CHUNK_GEOMETRY_LIST: u32 = 0x1A;
+pub const CHUNK_SKIN: u32 = 0x116;
+pub const CHUNK_HANIM: u32 = 0x11E;
+pub const CHUNK_FRAME_NAME: u32 = 0x253F2FE;
 
 pub const FLAG_TEXTURED: u32 = 0x04;
 pub const FLAG_PRELIT: u32 = 0x08;
@@ -78,6 +81,31 @@ pub struct Geometry {
     pub triangles: Vec<[u16; 3]>,
     pub tri_material: Vec<u16>,
     pub materials: Vec<Material>,
+    /// Datos de skinning (huesos que mueven cada vértice), si el modelo es animado.
+    pub skin: Option<Skin>,
+}
+
+/// Plugin Skin: por vértice 4 huesos y 4 pesos, y la matriz inversa de cada hueso (4 filas x 4 columnas, como en el archivo).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Skin {
+    pub num_bones: usize,
+    pub indices: Vec<[u8; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    pub inverse: Vec<[f32; 16]>,
+}
+
+/// Un frame (hueso o nodo) del modelo: transformación local respecto al padre.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FrameNode {
+    pub parent: i32,
+    /// Filas "derecha, arriba, adelante" de la matriz tal como están en el archivo.
+    pub rot: [f32; 9],
+    pub pos: [f32; 3],
+    pub name: String,
+    /// Id de hueso (HAnim) de este frame, si es un hueso.
+    pub bone_id: Option<i32>,
+    /// Si este frame es la raíz de una jerarquía HAnim: ids de hueso en el orden que usa el skinning.
+    pub hierarchy: Vec<i32>,
 }
 
 impl Geometry {
@@ -107,6 +135,7 @@ pub struct Dff {
     pub frames: u32,
     pub atomics: Vec<Atomic>,
     pub geometries: Vec<Geometry>,
+    pub frame_nodes: Vec<FrameNode>,
 }
 
 /// Decodifica el "library stamp" de la cabecera de chunk a una versión legible (0x3xxxx).
@@ -188,7 +217,10 @@ pub fn parse_dff(data: &[u8]) -> Result<Dff, DffError> {
     for ch in chunks(clump.body) {
         let ch = ch?;
         match ch.ty {
-            CHUNK_FRAME_LIST => dff.frames = parse_frame_count(ch.body)?,
+            CHUNK_FRAME_LIST => {
+                dff.frames = parse_frame_count(ch.body)?;
+                dff.frame_nodes = parse_frame_nodes(ch.body).unwrap_or_default();
+            }
             CHUNK_GEOMETRY_LIST => dff.geometries = parse_geometry_list(ch.body)?,
             CHUNK_ATOMIC => dff.atomics.push(parse_atomic(ch.body)?),
             _ => {}
@@ -211,6 +243,69 @@ fn first_struct(body: &[u8]) -> Result<&[u8], DffError> {
 
 fn parse_frame_count(body: &[u8]) -> Result<u32, DffError> {
     Cur::new(first_struct(body)?).u32("numero de frames")
+}
+
+/// Lee los frames de la lista de frames: matrices locales, padres, nombres y datos HAnim. `None` si no encaja.
+fn parse_frame_nodes(body: &[u8]) -> Option<Vec<FrameNode>> {
+    let mut it = chunks(body);
+    let head = it.next()?.ok()?;
+    if head.ty != CHUNK_STRUCT {
+        return None;
+    }
+    let n = u32::from_le_bytes(head.body.get(0..4)?.try_into().ok()?) as usize;
+    if n > 1024 || head.body.len() < 4 + n * 56 {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = &head.body[4 + i * 56..4 + (i + 1) * 56];
+        let f = f32s_from::<12>(&b[..48]);
+        let parent = i32::from_le_bytes(b[48..52].try_into().ok()?);
+        let mut rot = [0f32; 9];
+        rot.copy_from_slice(&f[..9]);
+        frames.push(FrameNode { parent, rot, pos: [f[9], f[10], f[11]], ..Default::default() });
+    }
+    // Después del Struct viene una Extension por frame, en orden.
+    for (i, ext) in it.filter_map(|x| x.ok()).filter(|x| x.ty == CHUNK_EXTENSION).enumerate() {
+        let Some(fr) = frames.get_mut(i) else { break };
+        for ch in chunks(ext.body).filter_map(|x| x.ok()) {
+            match ch.ty {
+                CHUNK_FRAME_NAME => fr.name = read_string(ch.body),
+                CHUNK_HANIM => {
+                    let id = ch.body.get(4..8).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    fr.bone_id = id.filter(|v| *v >= 0);
+                    let count = ch.body.get(8..12).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0) as usize;
+                    // version, id, nº de nodos, [flags, tamaño de keyframe, (id, índice, flags) x nodos]
+                    if count > 0 && count <= 256 {
+                        for k in 0..count {
+                            let at = 20 + k * 12;
+                            if let Some(b) = ch.body.get(at..at + 4) {
+                                fr.hierarchy.push(i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(frames)
+}
+
+/// Plugin Skin: nº de huesos, huesos usados, índices y pesos por vértice, matrices inversas.
+fn parse_skin(b: &[u8], nverts: usize) -> Option<Skin> {
+    let num_bones = *b.first()? as usize;
+    let used = *b.get(1)? as usize;
+    let mut p = 4 + used;
+    let vi = b.get(p..p + nverts * 4)?;
+    p += nverts * 4;
+    let vw = b.get(p..p + nverts * 16)?;
+    p += nverts * 16;
+    let mb = b.get(p..p + num_bones * 64)?;
+    let indices = vi.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    let weights = vw.chunks_exact(16).map(f32s_from::<4>).collect();
+    let inverse = mb.chunks_exact(64).map(f32s_from::<16>).collect();
+    Some(Skin { num_bones, indices, weights, inverse })
 }
 
 fn parse_atomic(body: &[u8]) -> Result<Atomic, DffError> {
@@ -254,6 +349,9 @@ fn parse_geometry(body: &[u8], version: u32) -> Result<Geometry, DffError> {
         let ch = ch?;
         if ch.ty == CHUNK_MATERIAL_LIST {
             g.materials = parse_material_list(ch.body)?;
+        } else if ch.ty == CHUNK_EXTENSION {
+            // Un skin ilegible no invalida la geometría: simplemente no se anima.
+            g.skin = chunks(ch.body).filter_map(|x| x.ok()).find(|x| x.ty == CHUNK_SKIN).and_then(|x| parse_skin(x.body, g.positions.len()));
         }
     }
     Ok(g)
@@ -598,5 +696,66 @@ mod tests {
         s.extend_from_slice(&[0u8; 12]);
         let g = chunk(CHUNK_GEOMETRY, &chunk(CHUNK_STRUCT, &s));
         assert!(matches!(parse_dff(&clump(&[g])), Err(DffError::TooBig(_))));
+    }
+
+    #[test]
+    fn parses_skin_plugin_layout() {
+        // 2 huesos, 1 usado, 2 vértices.
+        let mut b = vec![2u8, 1, 4, 0, 1];
+        b.extend([0, 1, 0, 0, 1, 0, 0, 0]); // índices de hueso
+        for w in [[1.0f32, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]] {
+            b.extend(w.iter().flat_map(|f| f.to_le_bytes()));
+        }
+        for m in 0..2 {
+            let mut mat = [0f32; 16];
+            mat[0] = 1.0;
+            mat[5] = 1.0;
+            mat[10] = 1.0;
+            mat[15] = 1.0;
+            mat[12] = m as f32;
+            b.extend(mat.iter().flat_map(|f| f.to_le_bytes()));
+        }
+        let s = parse_skin(&b, 2).unwrap();
+        assert_eq!((s.num_bones, s.indices.len(), s.inverse.len()), (2, 2, 2));
+        assert_eq!(s.indices[1], [1, 0, 0, 0]);
+        assert_eq!(s.weights[1], [0.5, 0.5, 0.0, 0.0]);
+        assert_eq!(s.inverse[1][12], 1.0);
+        assert!(parse_skin(&b[..b.len() - 1], 2).is_none(), "truncado");
+    }
+
+    #[test]
+    fn parses_frames_names_and_hanim_hierarchy() {
+        use test_util::chunk;
+        let mut st = 2u32.to_le_bytes().to_vec();
+        for (pos, parent) in [([0.0f32, 0.0, 0.0], -1i32), ([1.0, 2.0, 3.0], 0)] {
+            let rot = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            st.extend(rot.iter().chain(pos.iter()).flat_map(|f| f.to_le_bytes()));
+            st.extend(parent.to_le_bytes());
+            st.extend(0u32.to_le_bytes());
+        }
+        let mut body = chunk(CHUNK_STRUCT, &st);
+        let mut hanim = Vec::new();
+        for v in [0x100u32, 7, 2, 0, 36] {
+            hanim.extend(v.to_le_bytes());
+        }
+        for (id, idx) in [(7u32, 0u32), (9, 1)] {
+            hanim.extend(id.to_le_bytes());
+            hanim.extend(idx.to_le_bytes());
+            hanim.extend(0u32.to_le_bytes());
+        }
+        body.extend(chunk(CHUNK_EXTENSION, &chunk(CHUNK_HANIM, &hanim)));
+        let mut n1 = b"Pelvis".to_vec();
+        n1.push(0);
+        let mut e1 = chunk(CHUNK_FRAME_NAME, &n1);
+        let mut h1 = Vec::new();
+        for v in [0x100u32, 9, 0] {
+            h1.extend(v.to_le_bytes());
+        }
+        e1.extend(chunk(CHUNK_HANIM, &h1));
+        body.extend(chunk(CHUNK_EXTENSION, &e1));
+        let f = parse_frame_nodes(&body).unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].bone_id, f[0].hierarchy.clone()), (Some(7), vec![7, 9]));
+        assert_eq!((f[1].parent, f[1].pos, f[1].name.as_str(), f[1].bone_id), (0, [1.0, 2.0, 3.0], "Pelvis", Some(9)));
     }
 }
