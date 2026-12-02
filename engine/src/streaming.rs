@@ -59,6 +59,8 @@ pub enum StreamMsg {
     RemoveImages(Vec<u32>),
     /// El hilo no pudo arrancar o terminó con error.
     Failed(String),
+    /// Texto de diagnóstico para mostrar en pantalla.
+    Debug(String),
 }
 
 pub fn cell_of(x: f32, y: f32) -> Cell {
@@ -183,6 +185,9 @@ pub struct Streamer {
     image_keys: HashMap<u32, String>,
     next_image: u32,
     txd_cache: HashMap<String, Option<Vec<u8>>>,
+    /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
+    pending_debug: Option<String>,
+    debug_sent: bool,
 }
 
 fn stem(name: &str) -> String {
@@ -227,6 +232,8 @@ impl Streamer {
             image_keys: HashMap::new(),
             next_image: 0,
             txd_cache: HashMap::new(),
+            pending_debug: None,
+            debug_sent: false,
         })
     }
 
@@ -295,6 +302,10 @@ impl Streamer {
         let txd = self.txd_bytes(&txd_key);
         let sources: Vec<&[u8]> = txd.as_deref().into_iter().collect();
         let sm = viewer::build_model(&def.model, &parsed, &sources).ok()?;
+        if !self.debug_sent && !sm.debug.is_empty() {
+            self.debug_sent = true;
+            self.pending_debug = Some(sm.debug.clone());
+        }
 
         let (mut new_images, mut all_ids, mut local_to_global) = (Vec::new(), Vec::new(), Vec::new());
         for im in sm.images {
@@ -353,6 +364,9 @@ impl Streamer {
             out.push(StreamMsg::AddModels(new_models));
         }
         out.push(StreamMsg::AddCell { cell, instances });
+        if let Some(d) = self.pending_debug.take() {
+            out.push(StreamMsg::Debug(d));
+        }
     }
 }
 

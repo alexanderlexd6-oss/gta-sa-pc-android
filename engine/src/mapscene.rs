@@ -246,6 +246,7 @@ mod tests {
             center: [0.0; 3],
             radius: 1.0,
             missing: vec![],
+            debug: String::new(),
         }
     }
 

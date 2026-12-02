@@ -734,7 +734,7 @@ impl Gpu {
                     world.images.remove(&id);
                 }
             }
-            StreamMsg::Failed(_) => {}
+            StreamMsg::Failed(_) | StreamMsg::Debug(_) => {}
         }
     }
 

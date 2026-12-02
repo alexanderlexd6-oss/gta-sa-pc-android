@@ -39,6 +39,8 @@ struct App {
     cam_shared: Arc<Mutex<[f32; 2]>>,
     /// ¿Ya se avisó en el informe de que el mapa por zonas está funcionando?
     stream_announced: bool,
+    /// Diagnóstico de la primera palmera (se muestra bajo el contador del mapa).
+    debug_line: String,
     /// Dedos apoyados en la pantalla (modo mapa): izquierda = mover, derecha = mirar.
     touches: HashMap<u64, TouchState>,
     last_frame: Instant,
@@ -186,6 +188,13 @@ impl App {
                 self.show_extra();
                 return;
             }
+            if let StreamMsg::Debug(d) = &msg {
+                logfile::line(&format!("Diagnostico: {d}"));
+                self.debug_line = d.clone();
+                self.extra.push(format!("DIAGNOSTICO {d}"));
+                self.show_extra();
+                continue;
+            }
             let is_cell = matches!(msg, StreamMsg::AddCell { .. });
             if let Some(g) = self.gpu.as_mut() {
                 g.apply_stream(msg);
@@ -238,10 +247,14 @@ impl App {
                 let p = g.camera.pos;
                 let (shown, total) = g.map_stats;
                 let (cells, models, images) = g.world_stats();
-                g.set_map_caption(vec![
+                let mut caption = vec![
                     format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}  DIBUJA {}/{}", fps, p[0], p[1], p[2], shown, total),
                     format!("ZONAS {}  MODELOS {}  TEXTURAS {}", cells, models, images),
-                ]);
+                ];
+                if !self.debug_line.is_empty() {
+                    caption.push(self.debug_line.clone());
+                }
+                g.set_map_caption(caption);
             }
         }
     }
@@ -381,7 +394,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, debug_line: String::new(), touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

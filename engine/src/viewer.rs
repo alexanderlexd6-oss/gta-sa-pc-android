@@ -50,6 +50,8 @@ pub struct ShowModel {
     pub radius: f32,
     /// Texturas pedidas por los materiales que no se encontraron o no se pudieron decodificar.
     pub missing: Vec<String>,
+    /// Datos de diagnóstico (solo para modelos que se quieren inspeccionar; vacío si no).
+    pub debug: String,
 }
 
 impl ShowModel {
@@ -169,7 +171,40 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
         .fold(0.0f32, f32::max)
         .max(0.01);
 
-    Ok(ShowModel { name: name.to_string(), vertices, indices, batches, images, center, radius, missing })
+    let debug = if name.to_ascii_lowercase().contains("palm") { describe_for_debug(name, g, &batches, &images) } else { String::new() };
+    Ok(ShowModel { name: name.to_string(), vertices, indices, batches, images, center, radius, missing, debug })
+}
+
+/// Resumen corto (cabe en pantalla) de colores de vértice, de material y de textura de un modelo.
+fn describe_for_debug(name: &str, g: &dff::Geometry, batches: &[Batch], images: &[Image]) -> String {
+    let vc = if g.colors.is_empty() {
+        "SIN".to_string()
+    } else {
+        let max = g.colors.iter().fold([0u8; 3], |m, c| [m[0].max(c[0]), m[1].max(c[1]), m[2].max(c[2])]);
+        format!("{} {} {}", max[0], max[1], max[2])
+    };
+    let mut s = format!("{} VCMAX {} F {:X}", name.trim_end_matches(".dff"), vc, g.flags & 0xFF);
+    for b in batches.iter().take(2) {
+        let tex = match b.image.and_then(|i| images.get(i)) {
+            Some(im) => {
+                let (mut sum, mut n, mut opaque) = ([0u64; 3], 0u64, 0u64);
+                for p in im.rgba.chunks_exact(4) {
+                    n += 1;
+                    if p[3] > 25 {
+                        opaque += 1;
+                        for k in 0..3 {
+                            sum[k] += p[k] as u64;
+                        }
+                    }
+                }
+                let o = opaque.max(1);
+                format!("{} AVG {} {} {} OP {}%", im.name, sum[0] / o, sum[1] / o, sum[2] / o, 100 * opaque / n.max(1))
+            }
+            None => "SIN TEX".to_string(),
+        };
+        s.push_str(&format!(" | MAT {} {} {} {}", b.color[0], b.color[1], b.color[2], tex));
+    }
+    s
 }
 
 fn stem(name: &str) -> String {
