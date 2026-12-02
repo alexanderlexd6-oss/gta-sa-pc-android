@@ -127,30 +127,55 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         dffs.push((n.clone(), d, txd));
     }
     let using_parts = !dffs.is_empty();
-    // Las texturas de las piezas están repartidas en muchos TXD de player.img: se buscan los que traen lo que piden.
+    // Las texturas están repartidas en muchos TXD de player.img: se indexa qué textura trae cada uno.
+    let mut tex_index: Vec<(String, String)> = Vec::new();
+    for n in imgs.names("player.img", ".txd") {
+        let Some((bytes, _)) = imgs.read(&n) else { continue };
+        if let Ok(infos) = crate::txd::parse_txd(&bytes) {
+            tex_index.extend(infos.into_iter().map(|i| (i.name.to_ascii_lowercase(), n.clone())));
+        }
+    }
+    // Materiales sin textura en el archivo: el juego les pone la ropa por código. Aquí se asume una textura por pieza.
+    let mut material_info = Vec::new();
+    let mut guessed: Vec<String> = Vec::new();
+    for (label, d, _) in dffs.iter_mut() {
+        let stem = label.trim_end_matches(".dff").to_string();
+        let total: usize = d.geometries.iter().map(|g| g.materials.len()).sum();
+        let textured: usize = d.geometries.iter().flat_map(|g| g.materials.iter()).filter(|m| m.texture.is_some()).count();
+        material_info.push(format!("{stem}:{textured}/{total}"));
+        if textured == 0 && total > 0 {
+            let keys: &[&str] = match stem.as_str() {
+                "head" => &["player_face", "face", "head"],
+                "torso" => &["player_torso", "torso"],
+                "legs" => &["player_legs", "legs"],
+                "hands" => &["player_hands", "hands", "hand"],
+                _ => &["player_feet", "feet", "shoe", "foot"],
+            };
+            let pick = keys.iter().find_map(|k| tex_index.iter().find(|(t, _)| t == k).or_else(|| tex_index.iter().find(|(t, _)| t.contains(k))));
+            if let Some((t, _)) = pick {
+                for g in d.geometries.iter_mut() {
+                    for m in g.materials.iter_mut().filter(|m| m.texture.is_none()) {
+                        m.texture = Some(t.clone());
+                    }
+                }
+                guessed.push(format!("{stem}={t}"));
+            }
+        }
+    }
     let needed: std::collections::HashSet<String> = dffs.iter().flat_map(|(_, d, _)| d.geometries.iter().flat_map(|g| g.materials.iter().filter_map(|m| m.texture.as_ref().map(|t| t.to_ascii_lowercase())))).collect();
     let mut txd_store: Vec<Vec<u8>> = Vec::new();
-    let mut still_needed = needed.clone();
-    let mut order = imgs.names("player.img", ".txd");
-    let stems: Vec<String> = part_names.iter().map(|n| n.trim_end_matches(".dff").to_string()).collect();
-    order.sort_by_key(|n| (!stems.iter().any(|s| n.trim_end_matches(".txd") == s), n.clone()));
-    for n in order {
-        if still_needed.is_empty() {
-            break;
+    let mut loaded_txds: Vec<String> = Vec::new();
+    for t in &needed {
+        let Some((_, file)) = tex_index.iter().find(|(n, _)| n == t) else { continue };
+        if loaded_txds.contains(file) {
+            continue;
         }
-        let Some((bytes, _)) = imgs.read(&n) else { continue };
-        let Ok(infos) = crate::txd::parse_txd(&bytes) else { continue };
-        let hits: Vec<String> = infos.iter().map(|i| i.name.to_ascii_lowercase()).filter(|t| still_needed.contains(t)).collect();
-        if !hits.is_empty() {
-            for h in hits {
-                still_needed.remove(&h);
-            }
+        if let Some((bytes, _)) = imgs.read(file) {
             txd_store.push(bytes);
+            loaded_txds.push(file.clone());
         }
     }
-    if !using_parts {
-        dffs.push(("player.dff".into(), parsed.clone(), txd.clone()));
-    }
+    let key_textures: Vec<String> = tex_index.iter().map(|(t, _)| t.as_str()).filter(|t| ["torso", "legs", "face", "feet", "hand", "head"].iter().any(|k| t.contains(k))).take(14).map(|t| t.to_string()).collect();
     let mut parts = Vec::new();
     let mut part_skins: Vec<PartSkin> = Vec::new();
     let mut total_verts = 0usize;
@@ -168,8 +193,13 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
             let tmp = Dff { atomics: vec![Atomic { frame: 0, geometry: 0 }], geometries: vec![g.clone()], ..Default::default() };
             if let Ok(m) = viewer::build_model(label, &tmp, &sources) {
                 if m.vertices.len() == g.positions.len() {
-                    let ids: Vec<i32> = d.frame_nodes.iter().map(|f| &f.hierarchy).find(|h| !h.is_empty()).cloned().unwrap_or_default().into_iter().take(skin.num_bones).collect();
-                    let inverse = skin.inverse.iter().take(ids.len()).map(rig::mat_from_16).collect();
+                    let mut ids: Vec<i32> = d.frame_nodes.iter().map(|f| &f.hierarchy).find(|h| !h.is_empty()).cloned().unwrap_or_default().into_iter().take(skin.num_bones).collect();
+                    let mut inverse: Vec<math::Mat4> = skin.inverse.iter().take(ids.len()).map(rig::mat_from_16).collect();
+                    if ids.len() < skin.num_bones || inverse.len() < ids.len() {
+                        // La pieza no trae su propia jerarquía: se usa la del esqueleto.
+                        ids = rig.bone_ids().to_vec();
+                        inverse = rig.inverses().to_vec();
+                    }
                     part_skins.push(PartSkin { start: total_verts, skin: skin.clone(), ids, inverse });
                     total_verts += m.vertices.len();
                     parts.push(m);
@@ -194,6 +224,11 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         model.images.len(),
         if txd.is_none() { " (SIN PLAYER.TXD)" } else { "" }
     )];
+    report.push(format!("CJ MATERIALES CON TEXTURA: {}", material_info.join(" ").to_ascii_uppercase()));
+    if !guessed.is_empty() {
+        report.push(format!("CJ TEXTURAS ASUMIDAS: {}", guessed.join(" ").to_ascii_uppercase()));
+    }
+    report.push(format!("CJ TEXTURAS DE PLAYER.IMG ({} EN TOTAL): {}", tex_index.len(), key_textures.join(" ").to_ascii_uppercase()));
     report.push(if using_parts { format!("CJ PIEZAS DE PLAYER.IMG: {}", part_names.join(" ").to_ascii_uppercase()) } else { "CJ: NO SE ENCONTRARON PIEZAS EN PLAYER.IMG (SE USA PLAYER.DFF)".into() });
     report.push(format!("PLAYER.IMG DFF ({}): {}", player_dffs.len(), player_dffs.iter().take(60).map(|n| n.trim_end_matches(".dff")).collect::<Vec<_>>().join(" ").to_ascii_uppercase()));
     if !model.missing.is_empty() {
@@ -243,7 +278,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
 impl Character {
     /// Líneas cortas del informe de CJ para ver en el mapa (piezas, vértices, texturas que faltan).
     pub fn summary(&self) -> Vec<String> {
-        self.report.iter().filter(|l| l.starts_with("CJ")).take(3).cloned().collect()
+        self.report.iter().filter(|l| l.starts_with("CJ") || l.starts_with("ANIMACIONES")).take(7).cloned().collect()
     }
 
     pub fn find_anim(&self, name: &str) -> Option<usize> {

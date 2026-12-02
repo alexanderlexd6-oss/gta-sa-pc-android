@@ -487,8 +487,9 @@ impl App {
     fn anim_caption(&self) -> Option<String> {
         let c = self.cj.as_ref()?;
         self.player.as_ref()?;
-        let name = self.cj_anim.and_then(|i| c.anims.get(i)).map(|a| a.name.to_ascii_uppercase()).unwrap_or_else(|| "REPOSO".into());
+        let name = self.cj_anim.and_then(|i| c.anims.get(i)).map(|a| a.name.to_ascii_uppercase()).unwrap_or_else(|| "POSE DE REPOSO DEL ARCHIVO".into());
         Some(match self.test_anim {
+            Some(i) if i >= c.anims.len() => "PRUEBA: POSE DE REPOSO SIN ANIMACION  (ABAJO IZQ = SIGUIENTE, ABAJO CENTRO = ANTERIOR)".to_string(),
             Some(i) => format!("PRUEBA DE ANIMACION {}/{}: {}  (ABAJO IZQ = SIGUIENTE, ABAJO CENTRO = ANTERIOR)", i + 1, c.anims.len(), name),
             None => format!("ANIMACION AUTOMATICA: {}  (ABAJO IZQ = PROBAR UNA POR UNA)", name),
         })
@@ -501,12 +502,15 @@ impl App {
         if n == 0 {
             return;
         }
+        // Orden: automática -> pose de reposo del archivo (índice n) -> animaciones 0..n-1 -> automática.
         self.test_anim = match (self.test_anim, forward) {
-            (None, true) => Some(0),
+            (None, true) => Some(n),
             (None, false) => Some(n - 1),
+            (Some(i), true) if i == n => Some(0),
             (Some(i), true) if i + 1 < n => Some(i + 1),
             (Some(_), true) => None,
-            (Some(0), false) => None,
+            (Some(0), false) => Some(n),
+            (Some(i), false) if i == n => None,
             (Some(i), false) => Some(i - 1),
         };
     }

@@ -15,14 +15,16 @@ pub struct Rig {
     bone_frames: Vec<usize>,
     inverse: Vec<Mat4>,
     frame_of_bone_id: HashMap<i32, usize>,
+    ids: Vec<i32>,
 }
 
 fn mat_from_rows(rot: [f32; 9], pos: [f32; 3]) -> Mat4 {
     [[rot[0], rot[1], rot[2], 0.0], [rot[3], rot[4], rot[5], 0.0], [rot[6], rot[7], rot[8], 0.0], [pos[0], pos[1], pos[2], 1.0]]
 }
 
+/// Las cuartas componentes de cada fila son relleno en el archivo: se fuerzan a 0, 0, 0, 1.
 pub fn mat_from_16(s: &[f32; 16]) -> Mat4 {
-    [[s[0], s[1], s[2], s[3]], [s[4], s[5], s[6], s[7]], [s[8], s[9], s[10], s[11]], [s[12], s[13], s[14], s[15]]]
+    [[s[0], s[1], s[2], 0.0], [s[4], s[5], s[6], 0.0], [s[8], s[9], s[10], 0.0], [s[12], s[13], s[14], 1.0]]
 }
 
 /// Cuaternión (x, y, z, w) de la parte de rotación de una matriz de columnas.
@@ -107,7 +109,16 @@ impl Rig {
             bone_frames.push(*frame_of_bone_id.get(id).ok_or_else(|| format!("hueso {id} sin frame"))?);
         }
         let inverse = skin.inverse.iter().take(skin.num_bones).map(mat_from_16).collect();
-        Ok((Rig { frames: d.frame_nodes.clone(), bone_frames, inverse, frame_of_bone_id }, gi))
+        let ids = hierarchy.iter().take(skin.num_bones).copied().collect();
+        Ok((Rig { frames: d.frame_nodes.clone(), bone_frames, inverse, frame_of_bone_id, ids }, gi))
+    }
+
+    pub fn bone_ids(&self) -> &[i32] {
+        &self.ids
+    }
+
+    pub fn inverses(&self) -> &[Mat4] {
+        &self.inverse
     }
 
     pub fn bone_count(&self) -> usize {
