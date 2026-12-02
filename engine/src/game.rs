@@ -187,6 +187,8 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("gtasa-engine-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        // Carpeta siempre vacía: un proceso anterior con el mismo número pudo dejar archivos.
+        let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
     }
