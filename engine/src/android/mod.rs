@@ -338,6 +338,13 @@ impl App {
                 let (shown, total) = g.map_stats;
                 let (cells, models, images, tex_mb) = g.world_stats();
                 let (col_models, col_cells) = self.physics.counts();
+                let under = match &self.player {
+                    Some(pl) => match self.physics.ground_info(pl.pos[0], pl.pos[1], pl.pos[2] + 1.0, 60.0) {
+                        Some((name, z)) => format!("BAJO LOS PIES: {} (SUELO A Z {:.1})", name.to_ascii_uppercase(), z),
+                        None => "BAJO LOS PIES: NADA (SIN COLISION DE SUELO)".to_string(),
+                    },
+                    None => String::new(),
+                };
                 let mode = match &self.player {
                     None => "VOLANDO".to_string(),
                     Some(pl) if pl.no_ground => "A PIE (SIN SUELO CARGADO AUN)".to_string(),
@@ -350,6 +357,9 @@ impl App {
                     "ARRIBA IZQ = VISTA  ARRIBA DER = CAMINAR/VOLAR  ABAJO DER = SALTAR".to_string(),
                 ];
                 let mut caption = caption;
+                if !under.is_empty() {
+                    caption.push(under);
+                }
                 if let Some(a) = anim_caption {
                     caption.push(a);
                 }

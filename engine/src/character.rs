@@ -62,6 +62,18 @@ impl Images {
         Self { readers }
     }
 
+    /// Nombres (en minúsculas) de los recursos de un IMG con esa extensión.
+    fn names(&self, img_name: &str, ext: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .readers
+            .iter()
+            .filter(|(n, _, _)| n.eq_ignore_ascii_case(img_name))
+            .flat_map(|(_, _, m)| m.keys().filter(|k| k.ends_with(ext)).cloned())
+            .collect();
+        v.sort();
+        v
+    }
+
     /// Bytes del recurso y nombre del IMG donde estaba.
     fn read(&mut self, name: &str) -> Option<(Vec<u8>, String)> {
         let key = name.to_ascii_lowercase();
@@ -83,30 +95,57 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
     let (dff_bytes, where_dff) = imgs.read("player.dff").ok_or("no se encontro player.dff en player.img ni gta3.img")?;
     let parsed = dff::parse_dff(&dff_bytes).map_err(|e| format!("player.dff: {e}"))?;
     let txd = imgs.read("player.txd").map(|t| t.0);
-    let sources: Vec<&[u8]> = txd.as_deref().into_iter().collect();
-
     let (rig, _) = Rig::new(&parsed)?;
+
+    // El player.dff de gta3.img es solo el esqueleto (con una malla mínima). El cuerpo de CJ está en player.img,
+    // repartido en piezas (cabeza, torso, piernas...). Se buscan por nombre.
+    let player_dffs = imgs.names("player.img", ".dff");
+    let mut part_names: Vec<String> = Vec::new();
+    for key in ["head", "torso", "legs", "hands", "shoes", "shoe"] {
+        let exact = format!("{key}.dff");
+        let found = player_dffs.iter().find(|n| **n == exact).or_else(|| player_dffs.iter().find(|n| n.starts_with(key)));
+        if let Some(n) = found {
+            if !part_names.contains(n) {
+                part_names.push(n.clone());
+            }
+        }
+    }
+    let mut dffs: Vec<(String, Dff, Option<Vec<u8>>)> = Vec::new();
+    for n in &part_names {
+        let Some((bytes, _)) = imgs.read(n) else { continue };
+        let Ok(d) = dff::parse_dff(&bytes) else { continue };
+        let stem = n.trim_end_matches(".dff");
+        let txd = imgs.read(&format!("{stem}.txd")).or_else(|| imgs.read("player.txd")).map(|t| t.0);
+        dffs.push((n.clone(), d, txd));
+    }
+    let using_parts = !dffs.is_empty();
+    if !using_parts {
+        dffs.push(("player.dff".into(), parsed.clone(), txd.clone()));
+    }
     let mut parts = Vec::new();
     let mut skins: Vec<&Skin> = Vec::new();
-    let mut used: Vec<usize> = parsed.atomics.iter().map(|a| a.geometry as usize).collect();
-    used.sort_unstable();
-    used.dedup();
-    if used.is_empty() {
-        used = (0..parsed.geometries.len()).collect();
-    }
-    for gi in used {
-        let Some(g) = parsed.geometries.get(gi) else { continue };
-        let Some(skin) = g.skin.as_ref().filter(|s| s.indices.len() == g.positions.len()) else { continue };
-        let tmp = Dff { atomics: vec![Atomic { frame: 0, geometry: 0 }], geometries: vec![g.clone()], ..Default::default() };
-        if let Ok(m) = viewer::build_model("player", &tmp, &sources) {
-            if m.vertices.len() == g.positions.len() {
-                parts.push(m);
-                skins.push(skin);
+    for (label, d, t) in &dffs {
+        let sources: Vec<&[u8]> = t.as_deref().into_iter().collect();
+        let mut used: Vec<usize> = d.atomics.iter().map(|a| a.geometry as usize).collect();
+        used.sort_unstable();
+        used.dedup();
+        if used.is_empty() {
+            used = (0..d.geometries.len()).collect();
+        }
+        for gi in used {
+            let Some(g) = d.geometries.get(gi) else { continue };
+            let Some(skin) = g.skin.as_ref().filter(|s| s.indices.len() == g.positions.len()) else { continue };
+            let tmp = Dff { atomics: vec![Atomic { frame: 0, geometry: 0 }], geometries: vec![g.clone()], ..Default::default() };
+            if let Ok(m) = viewer::build_model(label, &tmp, &sources) {
+                if m.vertices.len() == g.positions.len() {
+                    parts.push(m);
+                    skins.push(skin);
+                }
             }
         }
     }
     if parts.is_empty() {
-        return Err("player.dff no tiene geometrias con skin utilizables".into());
+        return Err(format!("sin geometrias con skin utilizables (piezas buscadas: {})", if part_names.is_empty() { "ninguna encontrada".into() } else { part_names.join(" ") }));
     }
     let skin = Skin {
         num_bones: rig.bone_count(),
@@ -128,6 +167,8 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         model.images.len(),
         if txd.is_none() { " (SIN PLAYER.TXD)" } else { "" }
     )];
+    report.push(if using_parts { format!("CJ PIEZAS DE PLAYER.IMG: {}", part_names.join(" ").to_ascii_uppercase()) } else { "CJ: NO SE ENCONTRARON PIEZAS EN PLAYER.IMG (SE USA PLAYER.DFF)".into() });
+    report.push(format!("PLAYER.IMG DFF ({}): {}", player_dffs.len(), player_dffs.iter().take(60).map(|n| n.trim_end_matches(".dff")).collect::<Vec<_>>().join(" ").to_ascii_uppercase()));
     if !model.missing.is_empty() {
         let mut m = model.missing.clone();
         m.sort();
@@ -146,7 +187,10 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         }
         Some(Ok(bytes)) => match ifp::parse_ifp(&bytes) {
             Err(e) => {
-                report.push(format!("ANIMACIONES: ERROR {e}"));
+                report.push(format!("ANIMACIONES: ERROR {e}  ({} BYTES)", bytes.len()));
+                for row in bytes.chunks(24).take(8) {
+                    report.push(format!("  {}", row.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")));
+                }
                 (Vec::new(), false)
             }
             Ok((anims, err)) => {

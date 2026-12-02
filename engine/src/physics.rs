@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CollisionMesh {
+    pub name: String,
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     pub boxes: Vec<([f32; 3], [f32; 3])>,
@@ -44,7 +45,7 @@ impl CollisionMesh {
         } else {
             ([0.0; 3], 0.0)
         };
-        Self { vertices: m.vertices.clone(), triangles: m.triangles.clone(), boxes: m.boxes.clone(), bound_center: center, bound_radius: radius }
+        Self { name: m.name.clone(), vertices: m.vertices.clone(), triangles: m.triangles.clone(), boxes: m.boxes.clone(), bound_center: center, bound_radius: radius }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,18 +155,27 @@ impl CollisionWorld {
 
     /// Distancia hasta lo primero que toca el rayo (`dir` unitaria) en los `max_t` metros siguientes.
     pub fn raycast(&self, o: [f32; 3], dir: [f32; 3], max_t: f32) -> Option<f32> {
+        self.raycast_named(o, dir, max_t).map(|(t, _)| t)
+    }
+
+    /// Nombre del modelo y altura del suelo que hay bajo (x, y) (para diagnóstico en pantalla).
+    pub fn ground_info(&self, x: f32, y: f32, from_z: f32, max_drop: f32) -> Option<(&str, f32)> {
+        self.raycast_named([x, y, from_z], [0.0, 0.0, -1.0], max_drop).map(|(t, n)| (n, from_z - t))
+    }
+
+    fn raycast_named(&self, o: [f32; 3], dir: [f32; 3], max_t: f32) -> Option<(f32, &str)> {
         let (cx, cy) = cell_of(o[0], o[1]);
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, &str)> = None;
         // Un objeto grande puede estar centrado en una celda vecina: se miran 2 celdas a la redonda.
         for dx in -2..=2 {
             for dy in -2..=2 {
                 let Some(list) = self.cells.get(&(cx + dx, cy + dy)) else { continue };
                 for inst in list {
                     let Some(mesh) = self.meshes.get(&inst.model) else { continue };
-                    let limit = best.unwrap_or(max_t);
+                    let limit = best.map_or(max_t, |b| b.0);
                     if let Some(t) = hit_instance(mesh, inst, o, dir, limit) {
-                        if best.map_or(true, |b| t < b) {
-                            best = Some(t);
+                        if best.map_or(true, |b| t < b.0) {
+                            best = Some((t, mesh.name.as_str()));
                         }
                     }
                 }
