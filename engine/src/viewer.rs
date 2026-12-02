@@ -94,7 +94,7 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
         .map(|(i, &pos)| Vertex {
             pos,
             uv: uv.and_then(|u| u.get(i)).copied().unwrap_or([0.0, 0.0]),
-            color: if unlit_colors { [255, 255, 255, 255] } else { g.colors.get(i).copied().unwrap_or([255, 255, 255, 255]) },
+            color: if unlit_colors { [255, 255, 255, 255] } else { g.colors.get(i).copied().map(with_ambient).unwrap_or([255, 255, 255, 255]) },
         })
         .collect();
 
@@ -173,6 +173,16 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
 
     let debug = if name.to_ascii_lowercase().contains("palm") { describe_for_debug(name, g, &batches, &images) } else { String::new() };
     Ok(ShowModel { name: name.to_string(), vertices, indices, batches, images, center, radius, missing, debug })
+}
+
+/// Luz ambiente mínima (0..255) que se suma al color precalculado de los vértices. Sin ella, las sombras
+/// horneadas (y los modelos con color casi cero en muchos vértices, como las palmeras) salen negro puro.
+pub const AMBIENT_FLOOR: u32 = 90;
+
+/// Sube el color por canal a la escala [AMBIENT_FLOOR, 255]. El alfa no se toca.
+pub fn with_ambient(c: [u8; 4]) -> [u8; 4] {
+    let lift = |v: u8| (AMBIENT_FLOOR + v as u32 * (255 - AMBIENT_FLOOR) / 255) as u8;
+    [lift(c[0]), lift(c[1]), lift(c[2]), c[3]]
 }
 
 /// Resumen corto (cabe en pantalla) de colores de vértice, de material y de textura de un modelo.
@@ -317,10 +327,11 @@ mod tests {
 
     #[test]
     fn nearly_black_prelit_colors_are_ignored() {
-        // La geometría de prueba trae color (10, 20, 30): se conserva.
+        // La geometría de prueba trae color (10, 20, 30): se conserva, con la luz ambiente mínima.
         let t = make_txd(&[dxt1("a", 8, 8, 1), dxt1("b", 4, 4, 1)]);
         let m = build_model("x.dff", &model_dff(), &[&t]).unwrap();
-        assert_eq!(m.vertices[0].color, [10, 20, 30, 255]);
+        assert_eq!(m.vertices[0].color, with_ambient([10, 20, 30, 255]));
+        assert!(m.vertices[0].color[0] >= 90, "nunca negro puro");
         // Con colores casi negros se sustituyen por blanco.
         let mut d = model_dff();
         for g in d.geometries.iter_mut() {
@@ -330,5 +341,14 @@ mod tests {
         }
         let m = build_model("x.dff", &d, &[&t]).unwrap();
         assert!(m.vertices.iter().all(|v| v.color == [255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn ambient_floor_lifts_black_and_keeps_white_and_alpha() {
+        assert_eq!(with_ambient([0, 0, 0, 77]), [90, 90, 90, 77]);
+        assert_eq!(with_ambient([255, 255, 255, 255]), [255, 255, 255, 255]);
+        let mid = with_ambient([128, 128, 128, 255]);
+        assert!(mid[0] > 90 && mid[0] < 255);
+        assert!(with_ambient([40, 0, 255, 255])[0] < with_ambient([200, 0, 255, 255])[0], "conserva el orden de brillo");
     }
 }
