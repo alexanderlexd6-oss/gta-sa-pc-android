@@ -7,6 +7,7 @@
 use crate::dff::{self, Dff};
 use crate::game::find_ci;
 use crate::img;
+use crate::math;
 use crate::txd;
 use std::collections::HashMap;
 use std::fs::File;
@@ -71,12 +72,110 @@ impl ShowModel {
     }
 }
 
+/// Une varios modelos en uno (índices, lotes y texturas desplazados) y recalcula el encuadre.
+pub fn merge_models(parts: Vec<ShowModel>) -> Option<ShowModel> {
+    let mut it = parts.into_iter();
+    let mut m = it.next()?;
+    for p in it {
+        let (vo, io, imo) = (m.vertices.len() as u32, m.indices.len() as u32, m.images.len());
+        m.vertices.extend(p.vertices);
+        m.indices.extend(p.indices.iter().map(|i| i + vo));
+        m.batches.extend(p.batches.into_iter().map(|b| Batch { first_index: b.first_index + io, image: b.image.map(|i| i + imo), ..b }));
+        m.images.extend(p.images);
+        m.missing.extend(p.missing);
+    }
+    let (center, radius) = bounds_of(&m.vertices);
+    m.center = center;
+    m.radius = radius;
+    Some(m)
+}
+
+fn bounds_of(vertices: &[Vertex]) -> ([f32; 3], f32) {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for v in vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+    let radius = vertices
+        .iter()
+        .map(|v| {
+            let d = [v.pos[0] - center[0], v.pos[1] - center[1], v.pos[2] - center[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .fold(0.0f32, f32::max)
+        .max(0.01);
+    (center, radius)
+}
+
+/// Átomos que forman el modelo visible: se descartan las versiones dañadas (`_dam`) y de muy baja calidad (`_vlo`).
+/// Devuelve (geometría, frame) sin repetir.
+fn visible_atomics(d: &Dff) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for a in &d.atomics {
+        let (g, f) = (a.geometry as usize, a.frame as usize);
+        if g >= d.geometries.len() {
+            continue;
+        }
+        let name = d.frame_nodes.get(f).map(|n| n.name.to_ascii_lowercase()).unwrap_or_default();
+        if name.ends_with("_dam") || name.ends_with("_vlo") {
+            continue;
+        }
+        if !out.contains(&(g, f)) {
+            out.push((g, f));
+        }
+    }
+    out
+}
+
+/// Transformación al mundo de cada frame del DFF (identidad si el archivo no trae frames).
+fn frame_worlds(d: &Dff) -> Vec<math::Mat4> {
+    let mut w: Vec<math::Mat4> = Vec::with_capacity(d.frame_nodes.len());
+    for (i, f) in d.frame_nodes.iter().enumerate() {
+        let local = crate::rig::mat_from_rows(f.rot, f.pos);
+        w.push(if f.parent >= 0 && (f.parent as usize) < i { math::mul(&w[f.parent as usize], &local) } else { local });
+    }
+    w
+}
+
+fn is_identity(m: &math::Mat4) -> bool {
+    (0..4).all(|c| (0..4).all(|r| (m[c][r] - if c == r { 1.0 } else { 0.0 }).abs() < 1e-4))
+}
+
 /// Construye el modelo a dibujar. `txds` son los diccionarios donde buscar texturas, por orden.
+/// Si el DFF tiene varias partes visibles (átomos), se dibujan todas, cada una en la posición de su frame.
 pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, String> {
-    // Geometría con más triángulos entre las usadas por algún átomo (o, si no hay átomos, entre todas).
+    let parts = visible_atomics(d);
+    if parts.len() > 1 {
+        let worlds = frame_worlds(d);
+        let mut built = Vec::new();
+        for (gi, fi) in parts {
+            let tmp = Dff { atomics: vec![crate::dff::Atomic { frame: 0, geometry: 0 }], geometries: vec![d.geometries[gi].clone()], ..Default::default() };
+            let Ok(mut m) = build_single(name, &tmp, 0, txds) else { continue };
+            if let Some(w) = worlds.get(fi).filter(|w| !is_identity(w)) {
+                for v in m.vertices.iter_mut() {
+                    let p = math::transform(w, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
+                    v.pos = [p[0], p[1], p[2]];
+                }
+            }
+            built.push(m);
+        }
+        return merge_models(built).ok_or_else(|| "ninguna parte del modelo se pudo construir".to_string());
+    }
+    // Una sola parte visible: esa geometría; si no hay ninguna, la de más triángulos entre las usadas.
     let used: Vec<usize> = d.atomics.iter().map(|a| a.geometry as usize).filter(|&g| g < d.geometries.len()).collect();
     let pool: Vec<usize> = if used.is_empty() { (0..d.geometries.len()).collect() } else { used };
-    let gi = pool.iter().copied().max_by_key(|&i| d.geometries[i].triangles.len()).ok_or("el modelo no tiene geometrias")?;
+    let gi = match parts.first() {
+        Some(&(g, _)) => g,
+        None => pool.iter().copied().max_by_key(|&i| d.geometries[i].triangles.len()).ok_or("el modelo no tiene geometrias")?,
+    };
+    build_single(name, d, gi, txds)
+}
+
+fn build_single(name: &str, d: &Dff, gi: usize, txds: &[&[u8]]) -> Result<ShowModel, String> {
     let g = &d.geometries[gi];
     if g.positions.is_empty() || g.triangles.is_empty() {
         return Err("la geometria esta vacia".into());
@@ -153,23 +252,7 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
     }
 
     // Encuadre a partir de las posiciones (más fiable que la esfera guardada en el archivo).
-    let mut lo = [f32::MAX; 3];
-    let mut hi = [f32::MIN; 3];
-    for v in &vertices {
-        for k in 0..3 {
-            lo[k] = lo[k].min(v.pos[k]);
-            hi[k] = hi[k].max(v.pos[k]);
-        }
-    }
-    let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
-    let radius = vertices
-        .iter()
-        .map(|v| {
-            let d = [v.pos[0] - center[0], v.pos[1] - center[1], v.pos[2] - center[2]];
-            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-        })
-        .fold(0.0f32, f32::max)
-        .max(0.01);
+    let (center, radius) = bounds_of(&vertices);
 
     let debug = if name.to_ascii_lowercase().contains("palm") { describe_for_debug(name, g, &batches, &images) } else { String::new() };
     Ok(ShowModel { name: name.to_string(), vertices, indices, batches, images, center, radius, missing, debug })
@@ -350,5 +433,52 @@ mod tests {
         let mid = with_ambient([128, 128, 128, 255]);
         assert!(mid[0] > 90 && mid[0] < 255);
         assert!(with_ambient([40, 0, 255, 255])[0] < with_ambient([200, 0, 255, 255])[0], "conserva el orden de brillo");
+    }
+
+    fn tri_geometry(z: f32) -> dff::Geometry {
+        dff::Geometry {
+            positions: vec![[0.0, 0.0, z], [1.0, 0.0, z], [0.0, 1.0, z]],
+            triangles: vec![[0, 1, 2]],
+            tri_material: vec![0],
+            materials: vec![dff::Material { color: [255; 4], texture: None, mask: None }],
+            ..Default::default()
+        }
+    }
+
+    fn frame(name: &str, parent: i32, pos: [f32; 3]) -> dff::FrameNode {
+        dff::FrameNode { parent, rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], pos, name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn multi_part_models_draw_every_visible_part_at_its_frame() {
+        let d = Dff {
+            geometries: vec![tri_geometry(0.0), tri_geometry(0.0), tri_geometry(0.0), tri_geometry(0.0)],
+            atomics: vec![
+                dff::Atomic { frame: 1, geometry: 0 },
+                dff::Atomic { frame: 2, geometry: 1 },
+                dff::Atomic { frame: 3, geometry: 2 },
+                dff::Atomic { frame: 4, geometry: 3 },
+            ],
+            frame_nodes: vec![frame("root", -1, [0.0; 3]), frame("house", 0, [0.0; 3]), frame("door", 0, [10.0, 0.0, 5.0]), frame("house_dam", 0, [0.0; 3]), frame("house_vlo", 0, [0.0; 3])],
+            ..Default::default()
+        };
+        let m = build_model("house", &d, &[]).unwrap();
+        assert_eq!(m.vertices.len(), 6, "casa + puerta; sin _dam ni _vlo");
+        assert_eq!(m.indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(m.vertices[3].pos, [10.0, 0.0, 5.0], "la puerta va en la posicion de su frame");
+        assert!(m.radius > 5.0, "el encuadre cubre todas las partes");
+    }
+
+    #[test]
+    fn single_visible_part_keeps_its_geometry() {
+        let d = Dff {
+            geometries: vec![tri_geometry(0.0), tri_geometry(3.0)],
+            atomics: vec![dff::Atomic { frame: 1, geometry: 0 }, dff::Atomic { frame: 2, geometry: 1 }],
+            frame_nodes: vec![frame("root", -1, [0.0; 3]), frame("a", 0, [0.0; 3]), frame("a_dam", 0, [0.0; 3])],
+            ..Default::default()
+        };
+        let m = build_model("a", &d, &[]).unwrap();
+        assert_eq!(m.vertices.len(), 3);
+        assert_eq!(m.vertices[0].pos[2], 0.0);
     }
 }

@@ -272,6 +272,8 @@ pub fn full_report(game_dir: &Path, sample: usize) -> Vec<String> {
     lines.push(String::new());
     lines.extend(col_report(game_dir));
     lines.push(String::new());
+    lines.extend(plants_report(game_dir));
+    lines.push(String::new());
     lines.extend(crate::world::world_report(game_dir));
     lines
 }
@@ -329,6 +331,58 @@ pub fn col_report_lines(st: &ColStats, seconds: f32) -> Vec<String> {
         "VERSIONES COL1 {} COL2 {} COL3 {}. TRIANGULOS {}, CAJAS {}, ESFERAS {}, SIN SUELO {}",
         st.by_version[1], st.by_version[2], st.by_version[3], st.triangles, st.boxes, st.spheres, st.empty
     ));
+    l
+}
+
+/// Césped y plantas: `data/plants.dat` y los modelos de `models/grass/`. Solo lee y cuenta (la colocación va aparte).
+pub fn plants_report(game_dir: &Path) -> Vec<String> {
+    let mut l = Vec::new();
+    match find_ci(game_dir, "data/plants.dat").and_then(|p| std::fs::read_to_string(p).ok()) {
+        None => l.push("PLANTAS: NO SE ENCONTRO DATA/PLANTS.DAT".to_string()),
+        Some(text) => {
+            let data: Vec<&str> = text.lines().map(str::trim).filter(|x| !x.is_empty() && !x.starts_with('#') && !x.starts_with(';')).collect();
+            l.push(format!("PLANTAS: PLANTS.DAT TIENE {} LINEAS DE DATOS", data.len()));
+            for row in data.iter().take(3) {
+                l.push(format!("  {}", row.chars().take(110).collect::<String>().to_ascii_uppercase()));
+            }
+        }
+    }
+    let Some(dir) = find_ci(game_dir, "models/grass") else {
+        l.push("MODELS/GRASS: NO EXISTE".to_string());
+        return l;
+    };
+    let (mut ok, mut failed, mut txds, mut verts) = (0usize, 0usize, 0usize, 0usize);
+    let mut names = Vec::new();
+    let mut first_err: Option<String> = None;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut files: Vec<_> = rd.filter_map(Result::ok).collect();
+        files.sort_by_key(|e| e.file_name());
+        for e in files {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".txd") {
+                txds += 1;
+            } else if name.ends_with(".dff") {
+                match std::fs::read(e.path()).map_err(|x| x.to_string()).and_then(|b| dff::parse_dff(&b).map_err(|x| x.to_string())) {
+                    Ok(d) => {
+                        ok += 1;
+                        verts += d.geometries.iter().map(|g| g.positions.len()).sum::<usize>();
+                        names.push(name.trim_end_matches(".dff").to_string());
+                    }
+                    Err(x) => {
+                        failed += 1;
+                        first_err.get_or_insert(format!("{name}: {x}"));
+                    }
+                }
+            }
+        }
+    }
+    l.push(format!("MODELS/GRASS: {ok} DFF LEIDOS, {failed} FALLOS, {txds} TXD, {verts} VERTICES EN TOTAL"));
+    if !names.is_empty() {
+        l.push(format!("  {}", names.iter().take(16).cloned().collect::<Vec<_>>().join(" ").to_ascii_uppercase()));
+    }
+    if let Some(e) = first_err {
+        l.push(format!("  PRIMER ERROR: {}", e.to_ascii_uppercase()));
+    }
     l
 }
 
@@ -487,5 +541,11 @@ mod tests {
         let text = dff_report_lines(&st, 0.1).join("\n");
         assert!(text.contains("LEIDOS 1 FALLOS 1"), "{text}");
         assert!(text.contains("TEXTURAS wall"), "{text}");
+    }
+
+    #[test]
+    fn plants_report_handles_missing_files() {
+        let t = plants_report(Path::new("/no/existe")).join("\n");
+        assert!(t.contains("NO SE ENCONTRO DATA/PLANTS.DAT") && t.contains("MODELS/GRASS: NO EXISTE"), "{t}");
     }
 }

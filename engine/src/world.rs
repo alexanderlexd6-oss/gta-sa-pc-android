@@ -43,6 +43,20 @@ pub struct ObjDef {
     pub draw_dist: f32,
     pub flags: u32,
     pub timed: bool,
+    /// Hora de inicio y fin (0-24) de los objetos con horario.
+    pub hours: Option<(u8, u8)>,
+}
+
+/// ¿Se ve a esa hora un objeto con horario `(desde, hasta)`? Si desde > hasta cruza la medianoche.
+pub fn hour_visible(hours: (u8, u8), hour: u8) -> bool {
+    let (on, off) = hours;
+    if on == off {
+        true
+    } else if on < off {
+        hour >= on && hour < off
+    } else {
+        hour >= on || hour < off
+    }
 }
 
 fn fields(line: &str) -> Vec<&str> {
@@ -51,11 +65,13 @@ fn fields(line: &str) -> Vec<&str> {
 
 fn parse_obj_line(line: &str, timed: bool) -> Option<ObjDef> {
     let mut f = fields(line);
+    let mut hours = None;
     if timed {
         // Los objetos con horario terminan con hora de inicio y de fin.
         if f.len() < 7 {
             return None;
         }
+        hours = f[f.len() - 2].parse::<u8>().ok().zip(f[f.len() - 1].parse::<u8>().ok());
         f.truncate(f.len() - 2);
     }
     if f.len() < 5 {
@@ -67,7 +83,7 @@ fn parse_obj_line(line: &str, timed: bool) -> Option<ObjDef> {
         Ok(n) if (1..=3).contains(&n) && f.len() >= 5 + n as usize => (f[4].parse::<f32>().ok()?, f[f.len() - 1].parse::<u32>().ok()?),
         _ => (f[3].parse::<f32>().ok()?, f[f.len() - 1].parse::<u32>().ok()?),
     };
-    Some(ObjDef { id, model: f[1].to_string(), txd: f[2].to_string(), draw_dist: dist, flags, timed })
+    Some(ObjDef { id, model: f[1].to_string(), txd: f[2].to_string(), draw_dist: dist, flags, timed, hours })
 }
 
 /// Lee las secciones `objs` y `tobj` de un IDE.
@@ -276,6 +292,12 @@ pub fn report_lines(w: &World, dff_names: &HashSet<String>, txd_names: &HashSet<
         unresolved,
         100.0 * unresolved as f32 / total as f32
     ));
+    if unresolved > 0 {
+        let mut ids: Vec<i32> = all().filter(|i| !w.defs.contains_key(&i.id)).map(|i| i.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        l.push(format!("IDS SIN DEFINICION ({}): {}", ids.len(), ids.iter().take(14).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")));
+    }
     let defs_with_dff = w.defs.values().filter(|d| dff_names.contains(&d.model.to_ascii_lowercase())).count();
     let defs_with_txd = w.defs.values().filter(|d| txd_names.contains(&d.txd.to_ascii_lowercase())).count();
     l.push(format!(
@@ -401,7 +423,7 @@ mod tests {
     fn report_counts_unresolved_and_missing() {
         let mut w = World { ide_listed: 2, ipl_listed: 1, ..Default::default() };
         w.ide_missing.push("x.ide".into());
-        w.defs.insert(1, ObjDef { id: 1, model: "Mod1".into(), txd: "T1".into(), draw_dist: 100.0, flags: 0, timed: false });
+        w.defs.insert(1, ObjDef { id: 1, model: "Mod1".into(), txd: "T1".into(), draw_dist: 100.0, flags: 0, timed: false, hours: None });
         w.text_instances.push(Inst { id: 1, model: None, interior: 0, pos: [-10.0, 5.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], lod: -1 });
         w.binary_instances.push(Inst { id: 99, model: None, interior: 0, pos: [30.0, 40.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], lod: -1 });
         let dffs: HashSet<String> = ["mod1".to_string()].into();
@@ -411,5 +433,15 @@ mod tests {
         assert!(t.contains("1 SIN DEFINICION IDE (50.0%)"), "{t}");
         assert!(t.contains("DFF EN GTA3.IMG: 1/1   CON TXD: 0/1"), "{t}");
         assert!(t.contains("X -10..30  Y 5..40"), "{t}");
+    }
+
+    #[test]
+    fn timed_objects_know_their_hours() {
+        let v = parse_ide("tobj\n5, lit_win, txd, 100, 0, 20, 6\n6, day_win, txd, 100, 0, 6, 20\nend\n");
+        assert_eq!(v[0].hours, Some((20, 6)));
+        assert_eq!(v[1].hours, Some((6, 20)));
+        assert!(hour_visible((20, 6), 23) && hour_visible((20, 6), 3) && !hour_visible((20, 6), 12));
+        assert!(hour_visible((6, 20), 12) && !hour_visible((6, 20), 23));
+        assert!(hour_visible((0, 0), 5), "sin horario real: siempre");
     }
 }

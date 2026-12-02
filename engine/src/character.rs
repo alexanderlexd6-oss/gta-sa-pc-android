@@ -41,20 +41,7 @@ pub struct Character {
     pub report: Vec<String>,
 }
 
-/// Une varios modelos en uno (índices y texturas desplazados).
-pub fn merge_models(parts: Vec<ShowModel>) -> Option<ShowModel> {
-    let mut it = parts.into_iter();
-    let mut m = it.next()?;
-    for p in it {
-        let (vo, io, imo) = (m.vertices.len() as u32, m.indices.len() as u32, m.images.len());
-        m.vertices.extend(p.vertices);
-        m.indices.extend(p.indices.iter().map(|i| i + vo));
-        m.batches.extend(p.batches.into_iter().map(|b| viewer::Batch { first_index: b.first_index + io, image: b.image.map(|i| i + imo), ..b }));
-        m.images.extend(p.images);
-        m.missing.extend(p.missing);
-    }
-    Some(m)
-}
+pub use crate::viewer::merge_models;
 
 struct Images {
     readers: Vec<(String, BufReader<File>, HashMap<String, ImgEntry>)>,

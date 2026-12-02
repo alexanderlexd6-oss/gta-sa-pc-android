@@ -29,6 +29,8 @@ pub const CELL_SIZE: f32 = 100.0;
 pub const LOAD_RADIUS: f32 = 450.0;
 /// ...y se descartan las que quedan más lejos que esta (mayor, para que no entren y salgan sin parar).
 pub const UNLOAD_RADIUS: f32 = 600.0;
+/// Hora del juego (fija por ahora: mediodía) con la que se eligen los objetos con horario.
+pub const GAME_HOUR: u8 = 12;
 /// Alcance máximo que se le reconoce a una celda por tener objetos grandes (metros).
 pub const MAX_REACH: f32 = 400.0;
 /// Los modelos de baja calidad (LOD) se cargan mucho más lejos, para ver la ciudad a lo lejos.
@@ -475,6 +477,10 @@ impl Streamer {
         let mut new_cols = Vec::new();
         for (id, pos, rot) in insts {
             if self.failed.contains(&id) {
+                continue;
+            }
+            // Objetos con horario (p. ej. ventanas encendidas de noche): solo los de la hora del juego.
+            if self.defs.get(&id).and_then(|d| d.hours).is_some_and(|h| !world::hour_visible(h, GAME_HOUR)) {
                 continue;
             }
             if !self.res.has_model(id) {

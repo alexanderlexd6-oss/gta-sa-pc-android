@@ -18,7 +18,7 @@ pub struct Rig {
     ids: Vec<i32>,
 }
 
-fn mat_from_rows(rot: [f32; 9], pos: [f32; 3]) -> Mat4 {
+pub fn mat_from_rows(rot: [f32; 9], pos: [f32; 3]) -> Mat4 {
     [[rot[0], rot[1], rot[2], 0.0], [rot[3], rot[4], rot[5], 0.0], [rot[6], rot[7], rot[8], 0.0], [pos[0], pos[1], pos[2], 1.0]]
 }
 
