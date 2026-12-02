@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// Skinning de una pieza del cuerpo: sus vértices en la malla unida, sus huesos (ids de hueso y matrices inversas propias).
 struct PartSkin {
+    label: String,
     start: usize,
     skin: Skin,
     ids: Vec<i32>,
@@ -151,7 +152,11 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
                 "hands" => &["player_hands", "hands", "hand"],
                 _ => &["player_feet", "feet", "shoe", "foot"],
             };
-            let pick = keys.iter().find_map(|k| tex_index.iter().find(|(t, _)| t == k).or_else(|| tex_index.iter().find(|(t, _)| t.contains(k))));
+            let mut pick = keys.iter().find_map(|k| tex_index.iter().find(|(t, _)| t == k).or_else(|| tex_index.iter().find(|(t, _)| t.contains(k))));
+            if pick.is_none() && stem == "hands" {
+                // Las manos llevan el mismo tono de piel que el torso.
+                pick = ["player_torso", "torso"].iter().find_map(|k| tex_index.iter().find(|(t, _)| t == k).or_else(|| tex_index.iter().find(|(t, _)| t.contains(k))));
+            }
             if let Some((t, _)) = pick {
                 for g in d.geometries.iter_mut() {
                     for m in g.materials.iter_mut().filter(|m| m.texture.is_none()) {
@@ -200,7 +205,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
                         ids = rig.bone_ids().to_vec();
                         inverse = rig.inverses().to_vec();
                     }
-                    part_skins.push(PartSkin { start: total_verts, skin: skin.clone(), ids, inverse });
+                    part_skins.push(PartSkin { label: label.trim_end_matches(".dff").to_string(), start: total_verts, skin: skin.clone(), ids, inverse });
                     total_verts += m.vertices.len();
                     parts.push(m);
                 }
@@ -297,6 +302,36 @@ impl Character {
             rig::skin_vertices(&self.rest[p.start..end], &p.skin, &bones, &mut tmp);
             out.extend_from_slice(&tmp);
         }
+    }
+
+    /// Cuánto subir el modelo para que los pies toquen el suelo con esta animación: se toma el punto más bajo en
+    /// varios instantes y se usa la mediana (así un pie levantado al caminar no cuenta).
+    pub fn anim_offset(&self, anim: Option<usize>) -> f32 {
+        let Some(a) = anim.and_then(|i| self.anims.get(i)) else { return self.ground_offset };
+        let mut mins = Vec::new();
+        let mut out = Vec::new();
+        for k in 0..6 {
+            self.pose_vertices(anim, a.duration * k as f32 / 6.0, &mut out);
+            let m = out.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+            if m.is_finite() {
+                mins.push(m);
+            }
+        }
+        mins.sort_by(|x, y| x.total_cmp(y));
+        mins.get(mins.len() / 2).map_or(self.ground_offset, |m| -m)
+    }
+
+    /// Alturas (metros sobre el suelo) de cada pieza con las posiciones dadas, para diagnóstico en pantalla.
+    pub fn heights(&self, verts: &[[f32; 3]], offset: f32) -> String {
+        let mut s = String::from("ALTURAS CJ:");
+        for (i, p) in self.parts.iter().enumerate() {
+            let end = self.parts.get(i + 1).map_or(verts.len(), |n| n.start).min(verts.len());
+            let slice = verts.get(p.start..end).unwrap_or(&[]);
+            let lo = slice.iter().map(|v| v[2]).fold(f32::MAX, f32::min) + offset;
+            let hi = slice.iter().map(|v| v[2]).fold(f32::MIN, f32::max) + offset;
+            s.push_str(&format!(" {} {:.2} A {:.2}", p.label.to_ascii_uppercase(), lo, hi));
+        }
+        s
     }
 
     pub fn anim_duration(&self, anim: usize) -> f32 {

@@ -56,6 +56,7 @@ struct App {
     cj_anim: Option<usize>,
     cj_time: f32,
     cj_yaw: f32,
+    cj_offset: f32,
     /// Animación elegida a mano para probarla (`None` = automática según lo que hace el personaje).
     test_anim: Option<usize>,
     /// Milisegundos medios (suavizados) que cuestan la física y el personaje por fotograma.
@@ -369,6 +370,7 @@ impl App {
                     caption.push(a);
                     caption.push(format!("FISICA {:.2} MS  PERSONAJE {:.2} MS", self.ms_physics, self.ms_char));
                     if let Some(c) = &self.cj {
+                        caption.push(c.heights(&self.cj_verts, self.cj_offset));
                         caption.extend(c.summary());
                     }
                 }
@@ -476,10 +478,11 @@ impl App {
         if chosen != self.cj_anim {
             self.cj_anim = chosen;
             self.cj_time = 0.0;
+            self.cj_offset = c.anim_offset(chosen);
         }
         self.cj_time += dt;
         c.pose_vertices(chosen, self.cj_time, &mut self.cj_verts);
-        let m = character::world_matrix(p.pos, self.cj_yaw, c.ground_offset);
+        let m = character::world_matrix(p.pos, self.cj_yaw, self.cj_offset);
         g.update_character(&self.cj_verts, Some(m));
     }
 
@@ -626,7 +629,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }
