@@ -242,7 +242,13 @@ pub struct Player {
     pub on_ground: bool,
     /// No había colisión bajo el jugador en el último paso (aún no cargada): se queda quieto en vez de caer al vacío.
     pub no_ground: bool,
+    /// Segundos seguidos sin colisión bajo el jugador.
+    pub no_ground_time: f32,
 }
+
+/// Tras tanto tiempo sin colisión cargada el jugador cae hasta el nivel del mar (agua) en vez de flotar.
+pub const NO_GROUND_FALLBACK_SECS: f32 = 1.5;
+pub const SEA_LEVEL: f32 = 0.0;
 
 pub const GRAVITY: f32 = 20.0;
 pub const JUMP_SPEED: f32 = 7.5;
@@ -256,7 +262,7 @@ pub const RADIUS: f32 = 0.35;
 
 impl Player {
     pub fn new(pos: [f32; 3]) -> Self {
-        Self { pos, vz: 0.0, on_ground: false, no_ground: false }
+        Self { pos, vz: 0.0, on_ground: false, no_ground: false, no_ground_time: 0.0 }
     }
 
     /// ¿Hay una pared en el camino de este desplazamiento? Se lanzan rayos a dos alturas (por encima de lo que
@@ -300,6 +306,7 @@ impl Player {
         match world.ground_height(self.pos[0], self.pos[1], from, MAX_DROP) {
             Some(g) => {
                 self.no_ground = false;
+                self.no_ground_time = 0.0;
                 if new_z <= g + 1e-3 {
                     new_z = g;
                     self.vz = 0.0;
@@ -310,9 +317,21 @@ impl Player {
             }
             None => {
                 self.no_ground = true;
-                new_z = self.pos[2];
-                self.vz = 0.0;
-                self.on_ground = false;
+                self.no_ground_time += dt;
+                if self.no_ground_time >= NO_GROUND_FALLBACK_SECS && self.pos[2] >= SEA_LEVEL {
+                    // Sin suelo de verdad: se cae hasta la superficie del agua y se camina sobre ella.
+                    if new_z <= SEA_LEVEL + 1e-3 {
+                        new_z = SEA_LEVEL;
+                        self.vz = 0.0;
+                        self.on_ground = true;
+                    } else {
+                        self.on_ground = false;
+                    }
+                } else {
+                    new_z = self.pos[2];
+                    self.vz = 0.0;
+                    self.on_ground = false;
+                }
             }
         }
         self.pos[2] = new_z;
@@ -435,6 +454,16 @@ mod tests {
             p.step(&w, [0.0, 0.0], 0.016, false);
         }
         assert!(p.no_ground && p.pos[2] == 30.0, "no cae al vacío");
+    }
+
+    #[test]
+    fn player_falls_to_sea_level_after_long_time_without_ground() {
+        let w = CollisionWorld::default();
+        let mut p = Player::new([0.0, 0.0, 30.0]);
+        for _ in 0..400 {
+            p.step(&w, [0.0, 0.0], 0.016, false);
+        }
+        assert!(p.pos[2].abs() < 0.01 && p.on_ground, "z={}", p.pos[2]);
     }
 
     #[test]

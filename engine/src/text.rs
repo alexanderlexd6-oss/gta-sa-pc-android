@@ -156,6 +156,21 @@ pub fn render_with_max_scale(lines: &[String], width: u32, height: u32, bg: [u8;
     px
 }
 
+/// Ancho en píxeles de `s` dibujado con `scale`.
+pub fn text_width(s: &str, scale: usize) -> usize {
+    (s.chars().count() * 6).saturating_sub(1) * scale
+}
+
+/// Dibuja `s` con su esquina superior izquierda en (x, y) sobre un búfer RGBA8 de `w` x `h`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text(px: &mut [u8], w: usize, h: usize, x: usize, y: usize, scale: usize, s: &str, fg: [u8; 3]) {
+    let mut cx = x;
+    for ch in s.chars() {
+        draw_glyph(px, w, h, cx, y, scale, glyph(ch), fg);
+        cx += 6 * scale;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_glyph(px: &mut [u8], w: usize, h: usize, x: usize, y: usize, scale: usize, rows: [u8; 7], fg: [u8; 3]) {
     for (r, bits) in rows.iter().enumerate() {

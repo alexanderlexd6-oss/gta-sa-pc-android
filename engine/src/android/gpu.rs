@@ -251,6 +251,11 @@ pub struct Gpu {
     caption: Vec<String>,
     map_caption: Vec<String>,
     caption_overlay: Option<Overlay>,
+    /// Controles táctiles dibujados (a media resolución) y el estado con el que se dibujaron.
+    ui_overlay: Option<Overlay>,
+    ui_state: Option<crate::touchui::UiState>,
+    capture_pending: bool,
+    capture_note: Option<String>,
     world: Option<GpuWorld>,
     character: Option<GpuChar>,
     char_matrix: Option<math::Mat4>,
@@ -299,6 +304,10 @@ impl Gpu {
         let caps = surface.get_capabilities(&adapter);
         if let Some(f) = caps.formats.iter().copied().find(|f| !f.is_srgb()) {
             config.format = f;
+        }
+        // Para poder guardar capturas de pantalla, si la superficie lo permite.
+        if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
         surface.configure(&device, &config);
 
@@ -507,6 +516,10 @@ impl Gpu {
             caption: Vec::new(),
             map_caption: Vec::new(),
             caption_overlay: None,
+            ui_overlay: None,
+            ui_state: None,
+            capture_pending: false,
+            capture_note: None,
             world: None,
             character: None,
             char_matrix: None,
@@ -538,7 +551,10 @@ impl Gpu {
     }
 
     fn make_overlay(&self, rgba: &[u8], label: &str) -> Overlay {
-        let (w, h) = (self.config.width, self.config.height);
+        self.make_overlay_sized(rgba, label, self.config.width, self.config.height)
+    }
+
+    fn make_overlay_sized(&self, rgba: &[u8], label: &str, w: u32, h: u32) -> Overlay {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -747,6 +763,38 @@ impl Gpu {
         self.mode
     }
 
+    /// Pasa a la vista de gameplay (mapa) si ya hay mapa cargado.
+    pub fn show_map(&mut self) -> bool {
+        if !self.has_map() {
+            return false;
+        }
+        self.mode = ViewMode::Map;
+        self.rebuild_overlay();
+        true
+    }
+
+    /// Actualiza los controles táctiles dibujados; solo vuelve a dibujarlos si algo cambió.
+    pub fn set_ui(&mut self, state: crate::touchui::UiState) {
+        if self.ui_state.as_ref() == Some(&state) && self.ui_overlay.is_some() {
+            return;
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        let (ow, oh) = ((w / 2).max(1), (h / 2).max(1));
+        let rgba = crate::touchui::render(w as f32, h as f32, ow as usize, oh as usize, &state);
+        self.ui_overlay = Some(self.make_overlay_sized(&rgba, "touch-ui", ow, oh));
+        self.ui_state = Some(state);
+    }
+
+    /// Pide guardar la siguiente imagen dibujada (sin los botones) como PNG.
+    pub fn request_capture(&mut self) {
+        self.capture_pending = true;
+    }
+
+    /// Mensaje del último intento de captura (una sola vez).
+    pub fn take_capture_note(&mut self) -> Option<String> {
+        self.capture_note.take()
+    }
+
     /// Texto que se ve sobre el mapa (se actualiza cada segundo con los FPS).
     pub fn set_map_caption(&mut self, lines: Vec<String>) {
         self.map_caption = lines;
@@ -950,6 +998,44 @@ impl Gpu {
         self.rebuild_overlay();
     }
 
+    /// Lee la captura de la GPU y la guarda como PNG. Devuelve el mensaje que se enseña al usuario.
+    fn save_capture(&self, buffer: &wgpu::Buffer, padded: u32) -> String {
+        let (w, h) = (self.config.width as usize, self.config.height as usize);
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            return "NO SE PUDO LEER LA CAPTURA".to_string();
+        }
+        let data = slice.get_mapped_range();
+        let bgra = matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row = &data[y * padded as usize..y * padded as usize + w * 4];
+            for p in row.chunks_exact(4) {
+                if bgra {
+                    rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+                } else {
+                    rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        let png = crate::png::encode_rgba(&rgba, w as u32, h as u32);
+        let dir = "/storage/emulated/0/GTASA-engine-logs/capturas";
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let name = format!("captura-{secs}.png");
+        let _ = std::fs::create_dir_all(dir);
+        match std::fs::write(format!("{dir}/{name}"), png) {
+            Ok(()) => format!("CAPTURA GUARDADA: GTASA-ENGINE-LOGS/CAPTURAS/{}", name.to_ascii_uppercase()),
+            Err(e) => format!("NO SE PUDO GUARDAR LA CAPTURA: {e}"),
+        }
+    }
+
     pub fn render(&mut self) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
@@ -963,6 +1049,11 @@ impl Gpu {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
+        let capture = std::mem::take(&mut self.capture_pending);
+        let can_capture = capture && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC);
+        if capture && !can_capture {
+            self.capture_note = Some("ESTE MOVIL NO PERMITE CAPTURAR DESDE EL MOTOR".to_string());
+        }
         let draw_model = self.mode == ViewMode::Model && self.mesh.is_some();
         let draw_map = self.mode == ViewMode::Map && self.has_map();
         if draw_map {
@@ -1111,8 +1202,37 @@ impl Gpu {
                 pass.set_bind_group(0, &o.bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            // Botones táctiles encima de todo (no salen en las capturas).
+            if !can_capture {
+                if let Some(u) = self.ui_overlay.as_ref() {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &u.bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
         }
+        let readback = if can_capture {
+            let (w, h) = (self.config.width, self.config.height);
+            let padded = (w * 4).div_ceil(256) * 256;
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("capture"),
+                size: padded as u64 * h as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: &buffer, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            Some((buffer, padded))
+        } else {
+            None
+        };
         self.queue.submit(Some(encoder.finish()));
+        if let Some((buffer, padded)) = readback {
+            self.capture_note = Some(self.save_capture(&buffer, padded));
+        }
         frame.present();
         Ok(())
     }

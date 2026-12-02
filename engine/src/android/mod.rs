@@ -13,6 +13,7 @@ use crate::character::{self, Character};
 use crate::physics::{CollisionWorld, Placed, Player};
 use crate::{assets, game, viewer};
 use crate::screen::{self, ScreenInput};
+use crate::touchui::{self, Button, UiMode, UiState};
 use gpu::{Gpu, ViewMode};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -43,6 +44,9 @@ struct App {
     stream_announced: bool,
     /// Dedos apoyados en la pantalla (modo mapa): izquierda = mover, derecha = mirar.
     touches: HashMap<u64, TouchState>,
+    /// Botones táctiles mantenidos (saltar, correr, animación...) por id de dedo, y el aviso temporal en pantalla.
+    held: HashMap<u64, Button>,
+    toast: Option<(String, Instant)>,
     /// Colisiones de lo que hay cargado, jugador a pie (solo en modo caminar) y salto pedido.
     physics: CollisionWorld,
     player: Option<Player>,
@@ -74,6 +78,8 @@ struct TouchState {
     start: (f32, f32),
     last: (f32, f32),
     left: bool,
+    /// Dedo sobre el stick dibujado (centro fijo) en vez de un arrastre libre.
+    fixed_stick: bool,
 }
 
 /// Punto del mapa que se carga: Grove Street, Los Santos.
@@ -87,7 +93,6 @@ const WALK_SLOW: f32 = 1.9;
 /// Altura de los ojos en primera persona (sin CJ).
 const EYE_HEIGHT: f32 = crate::physics::EYE_HEIGHT;
 /// Lado de las esquinas táctiles que cambian de vista, de modo y saltan.
-const CORNER: f32 = 240.0;
 /// Distancia de la cámara al personaje (tercera persona) y altura a la que mira (metros).
 const CAM_DIST: f32 = 3.4;
 const CAM_TARGET_H: f32 = 1.3;
@@ -299,18 +304,30 @@ impl App {
         let mut char_update: Option<(f32, Option<f32>)> = None;
         let anim_caption = self.anim_caption();
         let body_caption = self.body_caption();
+        let (sw, sh) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
+        let mut stick_knob: Option<(i8, i8)> = None;
         let Some(g) = self.gpu.as_mut() else { return };
         if g.mode == ViewMode::Map {
             let (mut fwd, mut side) = (0.0f32, 0.0f32);
+            let mut knob = None;
             for t in self.touches.values().filter(|t| t.left) {
-                fwd = (-(t.last.1 - t.start.1) / 120.0).clamp(-1.0, 1.0);
-                side = ((t.last.0 - t.start.0) / 120.0).clamp(-1.0, 1.0);
+                if t.fixed_stick {
+                    let v = touchui::stick_vector(sw, sh, t.last.0, t.last.1);
+                    fwd = -v[1];
+                    side = v[0];
+                    knob = Some(touchui::quantize_knob(v));
+                } else {
+                    fwd = (-(t.last.1 - t.start.1) / 120.0).clamp(-1.0, 1.0);
+                    side = ((t.last.0 - t.start.0) / 120.0).clamp(-1.0, 1.0);
+                }
             }
+            stick_knob = knob;
+            let run_held = self.held.values().any(|b| *b == Button::Run);
             if let Some(p) = self.player.as_mut() {
                 let (sy, cy) = g.camera.yaw.sin_cos();
                 let mag = (fwd * fwd + side * side).sqrt().min(1.0);
                 // Poco stick = caminar, mucho = correr.
-                let speed = if mag < 0.05 { 0.0 } else if mag < 0.55 { WALK_SLOW } else { WALK_SPEED };
+                let speed = if mag < 0.05 { 0.0 } else if mag < 0.55 && !run_held { WALK_SLOW } else { WALK_SPEED };
                 let dir = [cy * fwd + sy * side, sy * fwd - cy * side];
                 let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-6);
                 let wish = [dir[0] / dl * speed, dir[1] / dl * speed];
@@ -361,7 +378,7 @@ impl App {
                     format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}  DIBUJA {}/{}", fps, p[0], p[1], p[2], shown, total),
                     format!("ZONAS {}  MODELOS {}  TEXTURAS {} ({:.0} MB)", cells, models, images, tex_mb),
                     format!("{mode}  COLISION {col_models} MODELOS EN {col_cells} ZONAS"),
-                    "ARRIBA IZQ = VISTA  ARRIBA DER = CAMINAR/VOLAR  ABAJO DER = SALTAR".to_string(),
+                    "STICK = MOVER  ARRASTRAR A LA DERECHA = MIRAR  BOTONES A LA DERECHA".to_string(),
                 ];
                 let mut caption = caption;
                 if !under.is_empty() {
@@ -384,6 +401,26 @@ impl App {
                 g.set_map_caption(caption);
             }
         }
+        // Controles táctiles dibujados y aviso de captura.
+        if let Some(note) = g.take_capture_note() {
+            logfile::line(&note);
+            self.toast = Some((note, now));
+        }
+        if self.toast.as_ref().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > 4.0) {
+            self.toast = None;
+        }
+        let ui_mode = match g.mode {
+            ViewMode::Report => UiMode::Report,
+            ViewMode::Model => UiMode::Model,
+            ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some() },
+        };
+        let mut pressed: Vec<Button> = self.held.values().copied().collect();
+        pressed.sort_by_key(|b| *b as u8);
+        pressed.dedup();
+        if stick_knob.is_some() {
+            pressed.push(Button::Stick);
+        }
+        g.set_ui(UiState { mode: ui_mode, pressed, knob: stick_knob, toast: self.toast.as_ref().map(|(t, _)| t.clone()) });
         let t1 = Instant::now();
         match char_update {
             Some((speed, heading)) => {
@@ -591,25 +628,67 @@ impl ApplicationHandler for App {
                 match t.phase {
                     TouchPhase::Started => {
                         if let Some(g) = self.gpu.as_mut() {
-                            let in_corner = x < CORNER && y < CORNER;
-                            if g.mode == ViewMode::Map && x > w - CORNER && y < CORNER {
-                                if self.player.take().is_none() {
-                                    self.player = Some(Player::new([g.camera.pos[0], g.camera.pos[1], g.camera.pos[2] - EYE_HEIGHT]));
+                            let ui_mode = match g.mode {
+                                ViewMode::Report => UiMode::Report,
+                                ViewMode::Model => UiMode::Model,
+                                ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some() },
+                            };
+                            match touchui::hit(w, h, ui_mode, x, y) {
+                                Some(Button::Stick) => {
+                                    self.touches.insert(t.id, TouchState { start: (x, y), last: (x, y), left: true, fixed_stick: true });
                                 }
-                                logfile::line(&format!("Modo: {}", if self.player.is_some() { "a pie" } else { "volando" }));
-                                self.touches.clear();
-                            } else if g.mode == ViewMode::Map && self.player.is_some() && x > w - CORNER && y > h - CORNER {
-                                self.jump_pending = true;
-                            } else if g.mode == ViewMode::Map && self.player.is_some() && self.cj.is_some() && y < CORNER && x > w * 0.5 - CORNER * 0.5 && x < w * 0.5 + CORNER * 0.5 {
-                                cycle_body = true;
-                            } else if g.mode == ViewMode::Map && self.player.is_some() && self.cj.is_some() && y > h - CORNER && (x < CORNER || (x > w * 0.5 - CORNER * 0.5 && x < w * 0.5 + CORNER * 0.5)) {
-                                forward_anim = Some(x < CORNER);
-                            } else if g.mode != ViewMode::Map || in_corner {
-                                let m = g.cycle_mode();
-                                logfile::line(&format!("Vista: {m:?}"));
-                                self.touches.clear();
-                            } else {
-                                self.touches.insert(t.id, TouchState { start: (x, y), last: (x, y), left: x < w / 2.0 });
+                                Some(Button::Jump) => {
+                                    self.jump_pending = true;
+                                    self.held.insert(t.id, Button::Jump);
+                                }
+                                Some(Button::Run) => {
+                                    self.held.insert(t.id, Button::Run);
+                                }
+                                Some(Button::AnimPrev) => {
+                                    forward_anim = Some(false);
+                                    self.held.insert(t.id, Button::AnimPrev);
+                                }
+                                Some(Button::AnimNext) => {
+                                    forward_anim = Some(true);
+                                    self.held.insert(t.id, Button::AnimNext);
+                                }
+                                Some(Button::Body) => {
+                                    cycle_body = true;
+                                    self.held.insert(t.id, Button::Body);
+                                }
+                                Some(Button::Capture) => {
+                                    g.request_capture();
+                                    self.held.insert(t.id, Button::Capture);
+                                }
+                                Some(Button::Gameplay) => {
+                                    if !g.show_map() {
+                                        self.toast = Some(("EL MAPA AUN NO ESTA LISTO".to_string(), Instant::now()));
+                                    }
+                                    self.touches.clear();
+                                }
+                                Some(Button::Mode) => {
+                                    if self.player.take().is_none() {
+                                        self.player = Some(Player::new([g.camera.pos[0], g.camera.pos[1], g.camera.pos[2] - EYE_HEIGHT]));
+                                    }
+                                    logfile::line(&format!("Modo: {}", if self.player.is_some() { "a pie" } else { "volando" }));
+                                    self.touches.clear();
+                                    self.held.clear();
+                                }
+                                Some(Button::View) => {
+                                    let m = g.cycle_mode();
+                                    logfile::line(&format!("Vista: {m:?}"));
+                                    self.touches.clear();
+                                    self.held.clear();
+                                }
+                                None if g.mode != ViewMode::Map => {
+                                    // Fuera del mapa, tocar en cualquier otro sitio cambia de vista como antes.
+                                    let m = g.cycle_mode();
+                                    logfile::line(&format!("Vista: {m:?}"));
+                                    self.touches.clear();
+                                }
+                                None => {
+                                    self.touches.insert(t.id, TouchState { start: (x, y), last: (x, y), left: x < w / 2.0, fixed_stick: false });
+                                }
                             }
                         }
                     }
@@ -623,6 +702,7 @@ impl ApplicationHandler for App {
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         self.touches.remove(&t.id);
+                        self.held.remove(&t.id);
                     }
                 }
                 if let Some(f) = forward_anim {
@@ -667,7 +747,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }
