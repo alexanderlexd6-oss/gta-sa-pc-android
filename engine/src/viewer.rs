@@ -80,6 +80,10 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
         return Err("la geometria esta vacia".into());
     }
 
+    // Algunos modelos traen el color precalculado casi negro (el juego los ilumina dinámicamente): se ignora
+    // ese color para que no se vean como siluetas negras.
+    let unlit_colors = !g.colors.is_empty() && g.colors.iter().all(|c| c[0].max(c[1]).max(c[2]) <= 12);
+
     let uv = g.uvs.first();
     let vertices: Vec<Vertex> = g
         .positions
@@ -88,7 +92,7 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
         .map(|(i, &pos)| Vertex {
             pos,
             uv: uv.and_then(|u| u.get(i)).copied().unwrap_or([0.0, 0.0]),
-            color: g.colors.get(i).copied().unwrap_or([255, 255, 255, 255]),
+            color: if unlit_colors { [255, 255, 255, 255] } else { g.colors.get(i).copied().unwrap_or([255, 255, 255, 255]) },
         })
         .collect();
 
@@ -274,5 +278,22 @@ mod tests {
         let m = build_model("x.dff", &model_dff(), &[&first, &second]).unwrap();
         assert_eq!(m.images.len(), 2);
         assert!(m.missing.is_empty());
+    }
+
+    #[test]
+    fn nearly_black_prelit_colors_are_ignored() {
+        // La geometría de prueba trae color (10, 20, 30): se conserva.
+        let t = make_txd(&[dxt1("a", 8, 8, 1), dxt1("b", 4, 4, 1)]);
+        let m = build_model("x.dff", &model_dff(), &[&t]).unwrap();
+        assert_eq!(m.vertices[0].color, [10, 20, 30, 255]);
+        // Con colores casi negros se sustituyen por blanco.
+        let mut d = model_dff();
+        for g in d.geometries.iter_mut() {
+            for c in g.colors.iter_mut() {
+                *c = [0, 3, 12, 255];
+            }
+        }
+        let m = build_model("x.dff", &d, &[&t]).unwrap();
+        assert!(m.vertices.iter().all(|v| v.color == [255, 255, 255, 255]));
     }
 }
