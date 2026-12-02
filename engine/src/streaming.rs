@@ -5,10 +5,12 @@
 //! Los modelos se identifican por el id del IDE y las texturas por un id propio (`u32`) compartido entre
 //! modelos. Cada modelo y cada textura llevan cuenta de uso (ver `Residency`) y se liberan al llegar a cero.
 
+use crate::col;
 use crate::dff;
 use crate::game::find_ci;
 use crate::img::{self, ImgEntry};
 use crate::mapscene::{downscale, DEFAULT_DRAW_DIST, MAX_TEXTURE_DIM};
+use crate::physics::CollisionMesh;
 use crate::viewer::{self, Batch, Image, Vertex};
 use crate::world::{self, ObjDef};
 use std::collections::{HashMap, HashSet};
@@ -81,6 +83,8 @@ pub enum StreamMsg {
     /// Siempre llega antes de los modelos que las usan.
     AddImages(Vec<(u32, Image)>),
     AddModels(Vec<(i32, StreamModel)>),
+    /// Colisión de modelos recién cargados (se libera con `RemoveModels`).
+    AddCollision(Vec<(i32, CollisionMesh)>),
     AddCell { cell: Cell, instances: Vec<StreamInstance> },
     RemoveCell(Cell),
     RemoveModels(Vec<i32>),
@@ -210,6 +214,9 @@ pub struct Streamer {
     reader: BufReader<File>,
     dffs: HashMap<String, ImgEntry>,
     txds: HashMap<String, ImgEntry>,
+    /// Modelos de colisión de todos los .col de gta3.img: nombre del modelo -> (archivo, posición dentro).
+    cols: HashMap<String, (ImgEntry, col::ColEntry)>,
+    col_cache: HashMap<String, Vec<u8>>,
     res: Residency,
     failed: HashSet<i32>,
     image_ids: HashMap<String, u32>,
@@ -239,6 +246,7 @@ impl Streamer {
         let mut reader = BufReader::new(File::open(&img_path).map_err(|e| e.to_string())?);
         let entries = img::read_directory(&mut reader).map_err(|e| e.to_string())?;
         let (mut dffs, mut txds) = (HashMap::new(), HashMap::new());
+        let mut cols = HashMap::new();
         for e in entries {
             match e.extension().as_deref() {
                 Some("dff") => {
@@ -246,6 +254,13 @@ impl Streamer {
                 }
                 Some("txd") => {
                     txds.insert(stem(&e.name), e);
+                }
+                Some("col") if e.size < 8 * 1024 * 1024 => {
+                    if let Ok(bytes) = img::read_entry(&mut reader, &e) {
+                        for ce in col::index_col_file(&bytes) {
+                            cols.insert(ce.name.to_ascii_lowercase(), (e.clone(), ce));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -257,6 +272,8 @@ impl Streamer {
             reader,
             dffs,
             txds,
+            cols,
+            col_cache: HashMap::new(),
             res: Residency::default(),
             failed: HashSet::new(),
             image_ids: HashMap::new(),
@@ -326,6 +343,22 @@ impl Streamer {
         v
     }
 
+    /// Colisión de un modelo, si existe y se puede leer.
+    fn load_collision(&mut self, model_name: &str) -> Option<CollisionMesh> {
+        let (file, ce) = self.cols.get(&model_name.to_ascii_lowercase())?.clone();
+        if self.col_cache.len() > 6 {
+            self.col_cache.clear();
+        }
+        if !self.col_cache.contains_key(&file.name) {
+            let bytes = img::read_entry(&mut self.reader, &file).ok()?;
+            self.col_cache.insert(file.name.clone(), bytes);
+        }
+        let bytes = self.col_cache.get(&file.name)?;
+        let m = col::parse_col_entry(bytes.get(ce.start..ce.start.checked_add(ce.len)?)?).ok()?;
+        let mesh = CollisionMesh::from_col(&m);
+        (!mesh.is_empty()).then_some(mesh)
+    }
+
     /// Lee y prepara un modelo. Devuelve el modelo, las texturas nuevas y todos los ids de textura que usa.
     fn load_model(&mut self, def: &ObjDef) -> Option<(StreamModel, Vec<(u32, Image)>, Vec<u32>)> {
         let e = self.dffs.get(&def.model.to_ascii_lowercase())?.clone();
@@ -372,6 +405,7 @@ impl Streamer {
         let source = if lod { &self.lod_cells } else { &self.cells };
         let insts: Vec<(i32, [f32; 3], [f32; 4])> = source.get(&base_cell(cell)).map(|v| v.iter().map(|i| (i.id, i.pos, i.rot)).collect()).unwrap_or_default();
         let (mut new_models, mut new_images, mut instances, mut used) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut new_cols = Vec::new();
         for (id, pos, rot) in insts {
             if self.failed.contains(&id) {
                 continue;
@@ -381,6 +415,11 @@ impl Streamer {
                 match self.load_model(&def) {
                     Some((model, imgs, ids)) => {
                         self.res.add_model(id, ids);
+                        if !lod {
+                            if let Some(mesh) = self.load_collision(&def.model) {
+                                new_cols.push((id, mesh));
+                            }
+                        }
                         new_models.push((id, model));
                         new_images.extend(imgs);
                     }
@@ -400,6 +439,9 @@ impl Streamer {
         }
         if !new_models.is_empty() {
             out.push(StreamMsg::AddModels(new_models));
+        }
+        if !new_cols.is_empty() {
+            out.push(StreamMsg::AddCollision(new_cols));
         }
         out.push(StreamMsg::AddCell { cell, instances });
         if let Some(d) = self.pending_debug.take() {

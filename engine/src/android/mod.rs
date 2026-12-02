@@ -9,6 +9,7 @@ mod handoff;
 mod logfile;
 
 use crate::streaming::{self, StreamMsg};
+use crate::physics::{CollisionWorld, Placed, Player, EYE_HEIGHT};
 use crate::{assets, game, viewer};
 use crate::screen::{self, ScreenInput};
 use gpu::{Gpu, ViewMode};
@@ -41,6 +42,10 @@ struct App {
     stream_announced: bool,
     /// Dedos apoyados en la pantalla (modo mapa): izquierda = mover, derecha = mirar.
     touches: HashMap<u64, TouchState>,
+    /// Colisiones de lo que hay cargado, jugador a pie (solo en modo caminar) y salto pedido.
+    physics: CollisionWorld,
+    player: Option<Player>,
+    jump_pending: bool,
     last_frame: Instant,
     fps_since: Instant,
     fps_frames: u32,
@@ -59,6 +64,10 @@ struct TouchState {
 const MAP_CENTER: [f32; 2] = [2495.0, -1665.0];
 /// Velocidad de vuelo con el stick al máximo (metros por segundo).
 const FLY_SPEED: f32 = 40.0;
+/// Velocidad a pie con el stick al máximo (corriendo).
+const WALK_SPEED: f32 = 6.0;
+/// Lado de las esquinas táctiles que cambian de vista, de modo y saltan.
+const CORNER: f32 = 160.0;
 
 impl App {
     /// Recalcula qué mostrar. Se llama en cada `resumed`, así al volver de Ajustes se actualiza solo.
@@ -115,6 +124,9 @@ impl App {
         }
         self.stream_rx = None;
         self.stream_announced = false;
+        self.physics = CollisionWorld::default();
+        self.player = None;
+        self.jump_pending = false;
         self.extra.clear();
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
@@ -192,6 +204,24 @@ impl App {
                 self.show_extra();
                 continue;
             }
+            // La física guarda su propia copia de lo cargado: colisiones de modelos y dónde está cada objeto.
+            if matches!(msg, StreamMsg::AddCollision(_)) {
+                if let StreamMsg::AddCollision(list) = msg {
+                    for (id, mesh) in list {
+                        self.physics.add_mesh(id, mesh);
+                    }
+                }
+                continue;
+            }
+            match &msg {
+                StreamMsg::AddCell { cell, instances } if !streaming::is_lod_key(*cell) => {
+                    let placed = instances.iter().map(|i| Placed { model: i.model, pos: i.pos, rot: i.rot }).collect();
+                    self.physics.add_cell(*cell, placed);
+                }
+                StreamMsg::RemoveCell(c) => self.physics.remove_cell(*c),
+                StreamMsg::RemoveModels(ids) => self.physics.remove_models(ids),
+                _ => {}
+            }
             let is_cell = matches!(msg, StreamMsg::AddCell { .. });
             if let Some(g) = self.gpu.as_mut() {
                 g.apply_stream(msg);
@@ -227,7 +257,12 @@ impl App {
                 fwd = (-(t.last.1 - t.start.1) / 120.0).clamp(-1.0, 1.0);
                 side = ((t.last.0 - t.start.0) / 120.0).clamp(-1.0, 1.0);
             }
-            if fwd != 0.0 || side != 0.0 {
+            if let Some(p) = self.player.as_mut() {
+                let (sy, cy) = g.camera.yaw.sin_cos();
+                let wish = [(cy * fwd + sy * side) * WALK_SPEED, (sy * fwd - cy * side) * WALK_SPEED];
+                p.step(&self.physics, wish, dt, std::mem::take(&mut self.jump_pending));
+                g.camera.pos = [p.pos[0], p.pos[1], p.pos[2] + EYE_HEIGHT];
+            } else if fwd != 0.0 || side != 0.0 {
                 g.camera.advance(fwd, side, FLY_SPEED * dt);
             }
             // El hilo de carga sigue a la cámara.
@@ -244,9 +279,17 @@ impl App {
                 let p = g.camera.pos;
                 let (shown, total) = g.map_stats;
                 let (cells, models, images, tex_mb) = g.world_stats();
+                let (col_models, col_cells) = self.physics.counts();
+                let mode = match &self.player {
+                    None => "VOLANDO".to_string(),
+                    Some(pl) if pl.no_ground => "A PIE (SIN SUELO CARGADO AUN)".to_string(),
+                    Some(pl) => format!("A PIE {}", if pl.on_ground { "EN EL SUELO" } else { "EN EL AIRE" }),
+                };
                 let caption = vec![
                     format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}  DIBUJA {}/{}", fps, p[0], p[1], p[2], shown, total),
                     format!("ZONAS {}  MODELOS {}  TEXTURAS {} ({:.0} MB)", cells, models, images, tex_mb),
+                    format!("{mode}  COLISION {col_models} MODELOS EN {col_cells} ZONAS"),
+                    "ARRIBA IZQ = VISTA  ARRIBA DER = CAMINAR/VOLAR  ABAJO DER = SALTAR".to_string(),
                 ];
                 g.set_map_caption(caption);
             }
@@ -325,13 +368,21 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Touch(t) => {
-                let (w, _h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
+                let (w, h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
                 let (x, y) = (t.location.x as f32, t.location.y as f32);
                 match t.phase {
                     TouchPhase::Started => {
                         if let Some(g) = self.gpu.as_mut() {
-                            let in_corner = x < 160.0 && y < 160.0;
-                            if g.mode != ViewMode::Map || in_corner {
+                            let in_corner = x < CORNER && y < CORNER;
+                            if g.mode == ViewMode::Map && x > w - CORNER && y < CORNER {
+                                if self.player.take().is_none() {
+                                    self.player = Some(Player::new([g.camera.pos[0], g.camera.pos[1], g.camera.pos[2] - EYE_HEIGHT]));
+                                }
+                                logfile::line(&format!("Modo: {}", if self.player.is_some() { "a pie" } else { "volando" }));
+                                self.touches.clear();
+                            } else if g.mode == ViewMode::Map && self.player.is_some() && x > w - CORNER && y > h - CORNER {
+                                self.jump_pending = true;
+                            } else if g.mode != ViewMode::Map || in_corner {
                                 let m = g.cycle_mode();
                                 logfile::line(&format!("Vista: {m:?}"));
                                 self.touches.clear();
@@ -388,7 +439,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

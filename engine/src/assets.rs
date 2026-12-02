@@ -270,8 +270,88 @@ pub fn full_report(game_dir: &Path, sample: usize) -> Vec<String> {
     lines.push(String::new());
     lines.extend(dff_report(game_dir, sample));
     lines.push(String::new());
+    lines.extend(col_report(game_dir));
+    lines.push(String::new());
     lines.extend(crate::world::world_report(game_dir));
     lines
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ColStats {
+    pub files: usize,
+    pub indexed: usize,
+    pub parsed: usize,
+    pub failed: usize,
+    pub by_version: [usize; 4],
+    pub triangles: usize,
+    pub boxes: usize,
+    pub spheres: usize,
+    pub empty: usize,
+    pub first_error: Option<String>,
+}
+
+/// Cuenta e intenta leer todos los modelos de colision de los .col dados (bytes de cada archivo).
+pub fn col_stats(files: &[Vec<u8>]) -> ColStats {
+    let mut st = ColStats { files: files.len(), ..Default::default() };
+    for f in files {
+        for e in crate::col::index_col_file(f) {
+            st.indexed += 1;
+            match crate::col::parse_col_entry(&f[e.start..e.start + e.len]) {
+                Ok(m) => {
+                    st.parsed += 1;
+                    st.by_version[(m.version as usize).min(3)] += 1;
+                    st.triangles += m.triangles.len();
+                    st.boxes += m.boxes.len();
+                    st.spheres += m.spheres.len();
+                    if m.triangles.is_empty() && m.boxes.is_empty() {
+                        st.empty += 1;
+                    }
+                }
+                Err(err) => {
+                    st.failed += 1;
+                    st.first_error.get_or_insert_with(|| format!("{}: {err:?}", e.name));
+                }
+            }
+        }
+    }
+    st
+}
+
+pub fn col_report_lines(st: &ColStats, seconds: f32) -> Vec<String> {
+    let mut l = vec![format!(
+        "COLISIONES ({} ARCHIVOS COL, {:.1} S): {} MODELOS, LEIDOS {} FALLOS {}",
+        st.files, seconds, st.indexed, st.parsed, st.failed
+    )];
+    if let Some(e) = &st.first_error {
+        l.push(format!("PRIMER ERROR: {e}"));
+    }
+    l.push(format!(
+        "VERSIONES COL1 {} COL2 {} COL3 {}. TRIANGULOS {}, CAJAS {}, ESFERAS {}, SIN SUELO {}",
+        st.by_version[1], st.by_version[2], st.by_version[3], st.triangles, st.boxes, st.spheres, st.empty
+    ));
+    l
+}
+
+pub fn col_report(game_dir: &Path) -> Vec<String> {
+    let Some(path) = find_ci(game_dir, "models/gta3.img") else {
+        return vec!["COLISIONES: NO SE ENCONTRO MODELS/GTA3.IMG".into()];
+    };
+    let t0 = Instant::now();
+    let run = || -> Result<ColStats, String> {
+        let mut r = BufReader::new(File::open(&path).map_err(|e| e.to_string())?);
+        let entries = img::read_directory(&mut r).map_err(|e| e.to_string())?;
+        let mut files = Vec::new();
+        for e in entries.iter().filter(|e| e.extension().as_deref() == Some("col") && e.size < 8 * 1024 * 1024) {
+            if let Ok(b) = img::read_entry(&mut r, e) {
+                files.push(b);
+            }
+        }
+        Ok(col_stats(&files))
+    };
+    match run() {
+        Ok(st) => col_report_lines(&st, t0.elapsed().as_secs_f32()),
+        Err(e) => vec![format!("COLISIONES: ERROR {e}")],
+    }
 }
 
 pub fn dff_report(game_dir: &Path, sample: usize) -> Vec<String> {
@@ -367,6 +447,21 @@ mod tests {
         assert_eq!(st.txds_read, 5);
         let lines = txd_report(Path::new("/no/existe"), 5);
         assert!(lines[0].contains("NO SE ENCONTRO"));
+    }
+
+    #[test]
+    fn col_stats_counts_models_versions_and_failures() {
+        use crate::col::test_util::{col1, col23};
+        let v = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut a = col1("one", &v, &[[0, 1, 2]], &[]);
+        a.extend(col23(3, "three", &v, &[[0, 1, 2]], &[([0.0; 3], [1.0; 3])]));
+        let st = col_stats(&[a, vec![1, 2, 3]]);
+        assert_eq!((st.files, st.indexed, st.parsed, st.failed), (2, 2, 2, 0));
+        assert_eq!((st.by_version[1], st.by_version[3]), (1, 1));
+        assert_eq!((st.triangles, st.boxes), (2, 1));
+        let text = col_report_lines(&st, 0.1).join("\n");
+        assert!(text.contains("2 MODELOS"), "{text}");
+        assert!(col_report(Path::new("/no/existe"))[0].contains("NO SE ENCONTRO"));
     }
 
     #[test]
