@@ -30,6 +30,9 @@ pub struct Character {
     rig: Rig,
     parts: Vec<PartSkin>,
     rest: Vec<[f32; 3]>,
+    /// Variantes de forma del cuerpo (morph targets unidos de todas las piezas) y la que está activa.
+    variants: Vec<Vec<[f32; 3]>>,
+    pub body: usize,
     pub anims: Vec<Anim>,
     /// ¿Hay que invertir los cuaterniones del IFP? Se decide comparando con la pose de reposo.
     pub flip: bool,
@@ -97,6 +100,11 @@ impl Images {
         }
         None
     }
+}
+
+fn c_variants_report(report: &mut Vec<String>, targets: &[(Vec<[f32; 3]>, Vec<Vec<[f32; 3]>>)], names: &[String]) {
+    let per: Vec<String> = targets.iter().zip(names).map(|((_, e), n)| format!("{}:{}", n.trim_end_matches(".dff"), e.len() + 1)).collect();
+    report.push(format!("CJ VARIANTES DE CUERPO POR PIEZA: {}", per.join(" ").to_ascii_uppercase()));
 }
 
 pub fn load_character(game_dir: &Path) -> Result<Character, String> {
@@ -183,6 +191,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
     let key_textures: Vec<String> = tex_index.iter().map(|(t, _)| t.as_str()).filter(|t| ["torso", "legs", "face", "feet", "hand", "head"].iter().any(|k| t.contains(k))).take(14).map(|t| t.to_string()).collect();
     let mut parts = Vec::new();
     let mut part_skins: Vec<PartSkin> = Vec::new();
+    let mut part_targets: Vec<(Vec<[f32; 3]>, Vec<Vec<[f32; 3]>>)> = Vec::new();
     let mut total_verts = 0usize;
     for (label, d, t) in &dffs {
         let sources: Vec<&[u8]> = txd_store.iter().map(|v| v.as_slice()).chain(t.as_deref()).collect();
@@ -207,6 +216,7 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
                     }
                     part_skins.push(PartSkin { label: label.trim_end_matches(".dff").to_string(), start: total_verts, skin: skin.clone(), ids, inverse });
                     total_verts += m.vertices.len();
+                    part_targets.push((g.positions.clone(), g.extra_targets.clone()));
                     parts.push(m);
                 }
             }
@@ -218,6 +228,11 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
     let geoms = parts.len();
     let model = merge_models(parts).ok_or("sin partes")?;
     let rest: Vec<[f32; 3]> = model.vertices.iter().map(|v| v.pos).collect();
+    let variant_count = 1 + part_targets.iter().map(|(_, e)| e.len()).max().unwrap_or(0);
+    let variants: Vec<Vec<[f32; 3]>> = (0..variant_count).map(|k| part_targets.iter().flat_map(|(base, extra)| if k == 0 { base.clone() } else { extra.get(k - 1).cloned().unwrap_or_else(|| base.clone()) }).collect()).collect();
+    // Con 3 o más variantes se supone 0 = normal, 1 = gordo, 2 = musculoso (se puede cambiar en pantalla).
+    let body = if variant_count >= 3 { 2 } else { variant_count - 1 };
+    let rest = variants.get(body).filter(|v| v.len() == rest.len()).cloned().unwrap_or(rest);
 
     let mut report = vec![format!(
         "CJ: PLAYER.DFF EN {}. {} GEOMETRIAS CON SKIN, {} VERT, {} TRI, {} HUESOS, {} TEXTURAS{}",
@@ -272,7 +287,8 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         },
     };
 
-    let mut c = Character { model, rig, parts: part_skins, rest, anims, flip, ground_offset: 0.0, report };
+    c_variants_report(&mut report, &part_targets, &part_names);
+    let mut c = Character { model, rig, parts: part_skins, rest, variants, body, anims, flip, ground_offset: 0.0, report };
     // Comprobación: en reposo cada pieza debe quedar donde está en el archivo. Si no, se prueban los huesos del esqueleto.
     let world = c.rig.world(None);
     let mut dev_text = Vec::new();
@@ -305,9 +321,21 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
 }
 
 impl Character {
+    pub fn body_count(&self) -> usize {
+        self.variants.len()
+    }
+
+    /// Cambia la forma del cuerpo (0 = primera variante...). Los vértices se recalculan en el siguiente fotograma.
+    pub fn set_body(&mut self, k: usize) {
+        if let Some(v) = self.variants.get(k).filter(|v| v.len() == self.rest.len()) {
+            self.rest = v.clone();
+            self.body = k;
+        }
+    }
+
     /// Líneas cortas del informe de CJ para ver en el mapa (piezas, vértices, texturas que faltan).
     pub fn summary(&self) -> Vec<String> {
-        self.report.iter().filter(|l| l.starts_with("CJ:") || l.starts_with("CJ DESVIO") || l.starts_with("CJ TEXTURAS ASUMIDAS") || l.starts_with("ANIMACIONES:")).cloned().collect()
+        self.report.iter().filter(|l| l.starts_with("CJ:") || l.starts_with("CJ VARIANTES") || l.starts_with("CJ DESVIO") || l.starts_with("CJ TEXTURAS ASUMIDAS") || l.starts_with("ANIMACIONES:")).cloned().collect()
     }
 
     pub fn find_anim(&self, name: &str) -> Option<usize> {

@@ -298,6 +298,7 @@ impl App {
         self.fps_frames += 1;
         let mut char_update: Option<(f32, Option<f32>)> = None;
         let anim_caption = self.anim_caption();
+        let body_caption = self.body_caption();
         let Some(g) = self.gpu.as_mut() else { return };
         if g.mode == ViewMode::Map {
             let (mut fwd, mut side) = (0.0f32, 0.0f32);
@@ -368,6 +369,9 @@ impl App {
                 }
                 if let Some(a) = anim_caption {
                     caption.push(a);
+                    if let Some(b) = body_caption {
+                        caption.push(b);
+                    }
                     caption.push(format!("FISICA {:.2} MS  PERSONAJE {:.2} MS", self.ms_physics, self.ms_char));
                     if let Some(c) = &self.cj {
                         caption.push(c.heights(&self.cj_verts, self.cj_offset));
@@ -481,9 +485,37 @@ impl App {
             self.cj_offset = c.anim_offset(chosen);
         }
         self.cj_time += dt;
-        c.pose_vertices(chosen, self.cj_time, &mut self.cj_verts);
+        // En el aire las animaciones de salto se reproducen una sola vez (no en bucle: parecería un segundo salto) y
+        // los pies se quedan a la altura que dicta la física (si no, la propia animación sumaría otra subida).
+        let air = !p.on_ground && !p.no_ground && self.test_anim.is_none();
+        let dur = chosen.map_or(0.0, |i| c.anim_duration(i));
+        let t = if air && dur > 0.02 { self.cj_time.min(dur - 0.01) } else { self.cj_time };
+        c.pose_vertices(chosen, t, &mut self.cj_verts);
+        if air {
+            let min_z = self.cj_verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
+            if min_z.is_finite() {
+                self.cj_offset = -min_z;
+            }
+        }
         let m = character::world_matrix(p.pos, self.cj_yaw, self.cj_offset);
         g.update_character(&self.cj_verts, Some(m));
+    }
+
+    /// Texto de la forma del cuerpo para la pantalla (solo si CJ tiene variantes).
+    fn body_caption(&self) -> Option<String> {
+        let c = self.cj.as_ref()?;
+        self.player.as_ref()?;
+        (c.body_count() > 1).then(|| format!("CUERPO {}/{}  (ARRIBA CENTRO = CAMBIAR)", c.body + 1, c.body_count()))
+    }
+
+    fn cycle_body(&mut self) {
+        if let Some(c) = self.cj.as_mut() {
+            let n = c.body_count();
+            if n > 1 {
+                let next = (c.body + 1) % n;
+                c.set_body(next);
+            }
+        }
     }
 
     /// Texto de la animación en uso para la pantalla.
@@ -555,6 +587,7 @@ impl ApplicationHandler for App {
                 let (w, h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
                 let (x, y) = (t.location.x as f32, t.location.y as f32);
                 let mut forward_anim: Option<bool> = None;
+                let mut cycle_body = false;
                 match t.phase {
                     TouchPhase::Started => {
                         if let Some(g) = self.gpu.as_mut() {
@@ -567,6 +600,8 @@ impl ApplicationHandler for App {
                                 self.touches.clear();
                             } else if g.mode == ViewMode::Map && self.player.is_some() && x > w - CORNER && y > h - CORNER {
                                 self.jump_pending = true;
+                            } else if g.mode == ViewMode::Map && self.player.is_some() && self.cj.is_some() && y < CORNER && x > w * 0.5 - CORNER * 0.5 && x < w * 0.5 + CORNER * 0.5 {
+                                cycle_body = true;
                             } else if g.mode == ViewMode::Map && self.player.is_some() && self.cj.is_some() && y > h - CORNER && (x < CORNER || (x > w * 0.5 - CORNER * 0.5 && x < w * 0.5 + CORNER * 0.5)) {
                                 forward_anim = Some(x < CORNER);
                             } else if g.mode != ViewMode::Map || in_corner {
@@ -592,6 +627,9 @@ impl ApplicationHandler for App {
                 }
                 if let Some(f) = forward_anim {
                     self.step_test_anim(f);
+                }
+                if cycle_body {
+                    self.cycle_body();
                 }
             }
             WindowEvent::Resized(size) => {

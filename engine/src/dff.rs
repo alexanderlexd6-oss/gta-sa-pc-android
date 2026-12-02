@@ -75,6 +75,8 @@ pub struct Geometry {
     /// Esfera envolvente del primer morph target: x, y, z, radio.
     pub bounds: [f32; 4],
     pub positions: Vec<[f32; 3]>,
+    /// Posiciones de los demás morph targets (el 0 está en `positions`). CJ los usa para el cuerpo gordo/musculoso.
+    pub extra_targets: Vec<Vec<[f32; 3]>>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<Vec<[f32; 2]>>,
     pub colors: Vec<[u8; 4]>,
@@ -429,6 +431,8 @@ fn parse_geometry_struct(body: &[u8], version: u32) -> Result<Geometry, DffError
             g.bounds = bounds;
             g.positions = verts;
             g.normals = norms;
+        } else if verts.len() == nv {
+            g.extra_targets.push(verts);
         }
     }
     if g.positions.len() != nv {
