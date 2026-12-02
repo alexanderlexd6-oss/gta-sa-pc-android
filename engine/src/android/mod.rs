@@ -58,6 +58,9 @@ struct App {
     cj_yaw: f32,
     /// Animación elegida a mano para probarla (`None` = automática según lo que hace el personaje).
     test_anim: Option<usize>,
+    /// Milisegundos medios (suavizados) que cuestan la física y el personaje por fotograma.
+    ms_physics: f32,
+    ms_char: f32,
     last_frame: Instant,
     fps_since: Instant,
     fps_frames: u32,
@@ -309,7 +312,9 @@ impl App {
                 let dir = [cy * fwd + sy * side, sy * fwd - cy * side];
                 let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-6);
                 let wish = [dir[0] / dl * speed, dir[1] / dl * speed];
+                let t0 = Instant::now();
                 p.step(&self.physics, wish, dt, std::mem::take(&mut self.jump_pending));
+                self.ms_physics += (t0.elapsed().as_secs_f32() * 1000.0 - self.ms_physics) * 0.05;
                 if self.cj.is_some() {
                     // Tercera persona: la cámara orbita detrás del personaje.
                     let (sp, cp) = g.camera.pitch.sin_cos();
@@ -362,6 +367,10 @@ impl App {
                 }
                 if let Some(a) = anim_caption {
                     caption.push(a);
+                    caption.push(format!("FISICA {:.2} MS  PERSONAJE {:.2} MS", self.ms_physics, self.ms_char));
+                    if let Some(c) = &self.cj {
+                        caption.extend(c.summary());
+                    }
                 }
                 if !self.load_stats.is_empty() {
                     caption.push(self.load_stats.clone());
@@ -369,8 +378,12 @@ impl App {
                 g.set_map_caption(caption);
             }
         }
+        let t1 = Instant::now();
         match char_update {
-            Some((speed, heading)) => self.update_character(dt, speed, heading),
+            Some((speed, heading)) => {
+                self.update_character(dt, speed, heading);
+                self.ms_char += (t1.elapsed().as_secs_f32() * 1000.0 - self.ms_char) * 0.05;
+            }
             // Fuera del modo a pie el personaje se esconde.
             None if self.player.is_none() => self.update_character(dt, 0.0, None),
             None => {}
@@ -609,7 +622,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, test_anim: None, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

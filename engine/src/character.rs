@@ -241,6 +241,11 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
 }
 
 impl Character {
+    /// Líneas cortas del informe de CJ para ver en el mapa (piezas, vértices, texturas que faltan).
+    pub fn summary(&self) -> Vec<String> {
+        self.report.iter().filter(|l| l.starts_with("CJ")).take(3).cloned().collect()
+    }
+
     pub fn find_anim(&self, name: &str) -> Option<usize> {
         self.anims.iter().position(|a| a.name.eq_ignore_ascii_case(name))
     }
