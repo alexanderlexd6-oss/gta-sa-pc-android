@@ -214,7 +214,11 @@ impl App {
             self.fps_since = now;
             if g.mode == ViewMode::Map {
                 let p = g.camera.pos;
-                g.set_map_caption(vec![format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}", fps, p[0], p[1], p[2]), self.map_info.clone()]);
+                let (shown, total) = g.map_stats;
+                g.set_map_caption(vec![
+                    format!("MAPA {:.0} FPS  POS {:.0} {:.0} {:.0}  DIBUJA {}/{}", fps, p[0], p[1], p[2], shown, total),
+                    self.map_info.clone(),
+                ]);
             }
         }
     }

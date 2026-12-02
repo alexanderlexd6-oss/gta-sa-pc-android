@@ -6,6 +6,7 @@
 pub mod assets;
 pub mod camera;
 pub mod dff;
+pub mod frustum;
 pub mod game;
 pub mod img;
 pub mod mapscene;

@@ -3,6 +3,7 @@
 //! Además dibuja una pantalla de estado: una textura RGBA (texto hecho por CPU) a pantalla completa.
 
 use crate::camera::Camera;
+use crate::frustum::{self, Cullable, Frustum};
 use crate::mapscene::MapScene;
 use crate::math;
 use crate::text;
@@ -94,6 +95,8 @@ struct GpuMap {
     models: Vec<GpuMapModel>,
     /// (modelo, matriz de colocación) ya ordenados por modelo.
     instances: Vec<(usize, math::Mat4)>,
+    /// Esfera envolvente en el mundo de cada instancia (mismo orden que `instances`).
+    cull: Vec<Cullable>,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     _textures: Vec<wgpu::Texture>,
@@ -149,6 +152,9 @@ pub struct Gpu {
     map: Option<GpuMap>,
     pub mode: ViewMode,
     pub camera: Camera,
+    visible: Vec<usize>,
+    /// (instancias dibujadas, instancias totales) del último fotograma del mapa.
+    pub map_stats: (usize, usize),
     start: Instant,
     pub backend: String,
     pub adapter_desc: String,
@@ -372,6 +378,8 @@ impl Gpu {
             map: None,
             mode: ViewMode::Report,
             camera: Camera::new([0.0, 0.0, 50.0], 0.0, 0.0),
+            visible: Vec::new(),
+            map_stats: (0, 0),
             frame_layout,
             start: Instant::now(),
             bc_supported,
@@ -661,6 +669,16 @@ impl Gpu {
         }
 
         let instances: Vec<(usize, math::Mat4)> = scene.instances.iter().map(|i| (i.model, math::placement(i.pos, i.rot))).collect();
+        let cull: Vec<Cullable> = scene
+            .instances
+            .iter()
+            .zip(&instances)
+            .map(|(i, (_, m))| {
+                let c = scene.models[i.model].bound_center;
+                let w = math::transform(m, [c[0], c[1], c[2], 1.0]);
+                Cullable { center: [w[0], w[1], w[2]], radius: scene.models[i.model].bound_radius, max_dist: i.draw_dist }
+            })
+            .collect();
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map-instances"),
             size: (instances.len().max(1) as u64) * INSTANCE_STRIDE,
@@ -675,7 +693,7 @@ impl Gpu {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &uniform, offset: 0, size: wgpu::BufferSize::new(64) }),
             }],
         });
-        GpuMap { models, instances, uniform, bind_group, _textures: textures, _buffers: buffers }
+        GpuMap { models, instances, cull, uniform, bind_group, _textures: textures, _buffers: buffers }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -708,10 +726,13 @@ impl Gpu {
             if let Some(map) = &self.map {
                 let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
                 let vp = math::mul(&math::perspective(0.9, aspect, 0.5, 900.0), &self.camera.view());
-                let mut bytes = vec![0u8; map.instances.len().max(1) * INSTANCE_STRIDE as usize];
-                for (k, (_, m)) in map.instances.iter().enumerate() {
-                    let mvp = math::mul(&vp, m);
-                    let at = k * INSTANCE_STRIDE as usize;
+                // Solo se dibuja lo que está dentro de la pantalla y a menos de su distancia de dibujo.
+                frustum::cull(&map.cull, self.camera.pos, &Frustum::from_view_proj(&vp), &mut self.visible);
+                self.map_stats = (self.visible.len(), map.instances.len());
+                let mut bytes = vec![0u8; self.visible.len().max(1) * INSTANCE_STRIDE as usize];
+                for (j, &k) in self.visible.iter().enumerate() {
+                    let mvp = math::mul(&vp, &map.instances[k].1);
+                    let at = j * INSTANCE_STRIDE as usize;
                     bytes[at..at + 64].copy_from_slice(&f32_bytes(&math::to_array(&mvp)));
                 }
                 self.queue.write_buffer(&map.uniform, 0, &bytes);
@@ -735,14 +756,15 @@ impl Gpu {
                 });
                 pass.set_pipeline(&self.mesh_pipeline);
                 let mut current = usize::MAX;
-                for (k, (mi, _)) in map.instances.iter().enumerate() {
-                    let model = &map.models[*mi];
-                    if *mi != current {
+                for (j, &k) in self.visible.iter().enumerate() {
+                    let mi = map.instances[k].0;
+                    let model = &map.models[mi];
+                    if mi != current {
                         pass.set_vertex_buffer(0, model.vertices.slice(..));
                         pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        current = *mi;
+                        current = mi;
                     }
-                    pass.set_bind_group(0, &map.bind_group, &[(k as u64 * INSTANCE_STRIDE) as u32]);
+                    pass.set_bind_group(0, &map.bind_group, &[(j as u64 * INSTANCE_STRIDE) as u32]);
                     for b in &model.batches {
                         pass.set_bind_group(1, &b.bind_group, &[]);
                         pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);

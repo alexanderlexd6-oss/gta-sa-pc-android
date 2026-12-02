@@ -13,6 +13,8 @@ use std::path::Path;
 
 /// Lado máximo de las texturas del mapa. Reducir de 512 a 128 ahorra 16 veces la memoria de esa textura.
 pub const MAX_TEXTURE_DIM: u32 = 128;
+/// Distancia de dibujo cuando el IDE no trae una válida.
+pub const DEFAULT_DRAW_DIST: f32 = 300.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapModel {
@@ -20,6 +22,9 @@ pub struct MapModel {
     pub indices: Vec<u32>,
     /// `image` apunta a `MapScene::images` (tabla compartida).
     pub batches: Vec<Batch>,
+    /// Esfera envolvente local del modelo (centro y radio), para descartar lo que no se ve.
+    pub bound_center: [f32; 3],
+    pub bound_radius: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +33,8 @@ pub struct MapInstance {
     pub pos: [f32; 3],
     /// Cuaternión tal como viene en el IPL (x, y, z, w).
     pub rot: [f32; 4],
+    /// Distancia máxima de dibujo (la del IDE).
+    pub draw_dist: f32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -119,7 +126,7 @@ impl Builder {
             .into_iter()
             .map(|b| Batch { image: b.image.and_then(|i| local_to_global.get(i).copied()), ..b })
             .collect();
-        self.scene.models.push(MapModel { vertices: sm.vertices, indices: sm.indices, batches });
+        self.scene.models.push(MapModel { vertices: sm.vertices, indices: sm.indices, batches, bound_center: sm.center, bound_radius: sm.radius });
         self.scene.models.len() - 1
     }
 }
@@ -204,7 +211,7 @@ pub fn load_map_scene(game_dir: &Path, center: [f32; 2], radius: f32, max_instan
             }
         };
         match idx {
-            Some(model) => b.scene.instances.push(MapInstance { model, pos: inst.pos, rot: inst.rot }),
+            Some(model) => b.scene.instances.push(MapInstance { model, pos: inst.pos, rot: inst.rot, draw_dist: if def.draw_dist > 0.0 { def.draw_dist } else { DEFAULT_DRAW_DIST } }),
             None => b.scene.skipped_instances += 1,
         }
         if k < 100 {
@@ -281,7 +288,7 @@ mod tests {
     fn describe_summarizes_scene() {
         let mut b = Builder::default();
         let m = b.add_model("t", model(vec![img("x", 128, 128, 1)], &[Some(0)]));
-        b.scene.instances.push(MapInstance { model: m, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0] });
+        b.scene.instances.push(MapInstance { model: m, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], draw_dist: 100.0 });
         let d = b.scene.describe();
         assert!(d.contains("1 INSTANCIAS, 1 MODELOS (0 FALLAN), 1 TEXTURAS (0 MB), 1 TRI"), "{d}");
     }
