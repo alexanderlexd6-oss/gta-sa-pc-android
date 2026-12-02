@@ -93,6 +93,8 @@ pub enum StreamMsg {
     Failed(String),
     /// Texto de diagnóstico para mostrar en pantalla.
     Debug(String),
+    /// Resumen de los modelos que no se pudieron cargar (para la línea de estado del mapa).
+    Stats(String),
 }
 
 pub fn cell_of(x: f32, y: f32) -> Cell {
@@ -226,6 +228,10 @@ pub struct Streamer {
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
+    /// Modelos no cargados por motivo: sin DFF, demasiado grande, no se pudo leer, formato no soportado, sin geometría útil.
+    fail_counts: [usize; 5],
+    fail_examples: Vec<String>,
+    fail_dirty: bool,
 }
 
 fn stem(name: &str) -> String {
@@ -282,6 +288,9 @@ impl Streamer {
             txd_cache: HashMap::new(),
             pending_debug: None,
             debug_sent: false,
+            fail_counts: [0; 5],
+            fail_examples: Vec::new(),
+            fail_dirty: false,
         })
     }
 
@@ -361,16 +370,52 @@ impl Streamer {
 
     /// Lee y prepara un modelo. Devuelve el modelo, las texturas nuevas y todos los ids de textura que usa.
     fn load_model(&mut self, def: &ObjDef) -> Option<(StreamModel, Vec<(u32, Image)>, Vec<u32>)> {
-        let e = self.dffs.get(&def.model.to_ascii_lowercase())?.clone();
+        let r = self.load_model_inner(def);
+        if r.is_none() {
+            self.fail_dirty = true;
+        }
+        r
+    }
+
+    fn note_failure(&mut self, kind: usize, name: &str) {
+        self.fail_counts[kind] += 1;
+        if self.fail_examples.len() < 4 {
+            self.fail_examples.push(name.to_ascii_uppercase());
+        }
+    }
+
+    /// Resumen corto de los fallos de carga, p. ej. "FALLOS 12 (SIN DFF 3, FORMATO 9) EJ LAWN01 ...".
+    pub fn failure_summary(&self) -> String {
+        const NAMES: [&str; 5] = ["SIN DFF", "GRANDE", "LECTURA", "FORMATO", "VACIO"];
+        let total: usize = self.fail_counts.iter().sum();
+        let parts: Vec<String> = NAMES.iter().zip(self.fail_counts).filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k} {n}")).collect();
+        format!("MODELOS FALLIDOS {total} ({}) {}", parts.join(", "), self.fail_examples.join(" "))
+    }
+
+    fn load_model_inner(&mut self, def: &ObjDef) -> Option<(StreamModel, Vec<(u32, Image)>, Vec<u32>)> {
+        let Some(e) = self.dffs.get(&def.model.to_ascii_lowercase()).cloned() else {
+            self.note_failure(0, &def.model);
+            return None;
+        };
         if e.size > 4 * 1024 * 1024 {
+            self.note_failure(1, &def.model);
             return None;
         }
-        let bytes = img::read_entry(&mut self.reader, &e).ok()?;
-        let parsed = dff::parse_dff(&bytes).ok()?;
+        let Ok(bytes) = img::read_entry(&mut self.reader, &e) else {
+            self.note_failure(2, &def.model);
+            return None;
+        };
+        let Ok(parsed) = dff::parse_dff(&bytes) else {
+            self.note_failure(3, &def.model);
+            return None;
+        };
         let txd_key = def.txd.to_ascii_lowercase();
         let txd = self.txd_bytes(&txd_key);
         let sources: Vec<&[u8]> = txd.as_deref().into_iter().collect();
-        let sm = viewer::build_model(&def.model, &parsed, &sources).ok()?;
+        let Ok(sm) = viewer::build_model(&def.model, &parsed, &sources) else {
+            self.note_failure(4, &def.model);
+            return None;
+        };
         if !self.debug_sent && !sm.debug.is_empty() {
             self.debug_sent = true;
             self.pending_debug = Some(sm.debug.clone());
@@ -446,6 +491,9 @@ impl Streamer {
         out.push(StreamMsg::AddCell { cell, instances });
         if let Some(d) = self.pending_debug.take() {
             out.push(StreamMsg::Debug(d));
+        }
+        if std::mem::take(&mut self.fail_dirty) {
+            out.push(StreamMsg::Stats(self.failure_summary()));
         }
     }
 }

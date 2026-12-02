@@ -46,6 +46,8 @@ struct App {
     physics: CollisionWorld,
     player: Option<Player>,
     jump_pending: bool,
+    /// Último resumen de modelos que no se pudieron cargar.
+    load_stats: String,
     last_frame: Instant,
     fps_since: Instant,
     fps_frames: u32,
@@ -67,7 +69,7 @@ const FLY_SPEED: f32 = 40.0;
 /// Velocidad a pie con el stick al máximo (corriendo).
 const WALK_SPEED: f32 = 6.0;
 /// Lado de las esquinas táctiles que cambian de vista, de modo y saltan.
-const CORNER: f32 = 160.0;
+const CORNER: f32 = 240.0;
 
 impl App {
     /// Recalcula qué mostrar. Se llama en cada `resumed`, así al volver de Ajustes se actualiza solo.
@@ -127,6 +129,7 @@ impl App {
         self.physics = CollisionWorld::default();
         self.player = None;
         self.jump_pending = false;
+        self.load_stats.clear();
         self.extra.clear();
         let mut shown = lines.clone();
         if let Some(r) = report.as_ref().filter(|r| r.status == game::Status::DataReadable) {
@@ -197,6 +200,10 @@ impl App {
                 self.stream_rx = None;
                 self.show_extra();
                 return;
+            }
+            if let StreamMsg::Stats(s) = &msg {
+                self.load_stats = s.clone();
+                continue;
             }
             if let StreamMsg::Debug(d) = &msg {
                 logfile::line(&format!("Diagnostico: {d}"));
@@ -291,6 +298,10 @@ impl App {
                     format!("{mode}  COLISION {col_models} MODELOS EN {col_cells} ZONAS"),
                     "ARRIBA IZQ = VISTA  ARRIBA DER = CAMINAR/VOLAR  ABAJO DER = SALTAR".to_string(),
                 ];
+                let mut caption = caption;
+                if !self.load_stats.is_empty() {
+                    caption.push(self.load_stats.clone());
+                }
                 g.set_map_caption(caption);
             }
         }
@@ -439,7 +450,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

@@ -1,8 +1,8 @@
 //! Física mínima: altura del suelo bajo un punto (rayo vertical contra las colisiones de los objetos
 //! colocados) y un jugador con gravedad que camina sobre ese suelo. Código puro (sin GPU).
 //!
-//! Limitaciones conscientes de este primer paso: solo hay colisión con el suelo (caras y cajas, las esferas
-//! se ignoran); el jugador atraviesa paredes y no hay pendientes máximas.
+//! Limitaciones: colisión con caras y cajas (las esferas se ignoran); las paredes se detectan con dos rayos
+//! horizontales (no es una cápsula), así que se pueden atravesar huecos muy estrechos o rampas muy empinadas.
 
 use crate::col::ColModel;
 use crate::math;
@@ -149,7 +149,12 @@ impl CollisionWorld {
 
     /// Altura del suelo más alto bajo (x, y) que esté a `from_z` o por debajo, hasta `max_drop` metros más abajo.
     pub fn ground_height(&self, x: f32, y: f32, from_z: f32, max_drop: f32) -> Option<f32> {
-        let (cx, cy) = cell_of(x, y);
+        self.raycast([x, y, from_z], [0.0, 0.0, -1.0], max_drop).map(|t| from_z - t)
+    }
+
+    /// Distancia hasta lo primero que toca el rayo (`dir` unitaria) en los `max_t` metros siguientes.
+    pub fn raycast(&self, o: [f32; 3], dir: [f32; 3], max_t: f32) -> Option<f32> {
+        let (cx, cy) = cell_of(o[0], o[1]);
         let mut best: Option<f32> = None;
         // Un objeto grande puede estar centrado en una celda vecina: se miran 2 celdas a la redonda.
         for dx in -2..=2 {
@@ -157,9 +162,10 @@ impl CollisionWorld {
                 let Some(list) = self.cells.get(&(cx + dx, cy + dy)) else { continue };
                 for inst in list {
                     let Some(mesh) = self.meshes.get(&inst.model) else { continue };
-                    if let Some(z) = self.hit_instance(mesh, inst, x, y, from_z, max_drop) {
-                        if best.map_or(true, |b| z > b) {
-                            best = Some(z);
+                    let limit = best.unwrap_or(max_t);
+                    if let Some(t) = hit_instance(mesh, inst, o, dir, limit) {
+                        if best.map_or(true, |b| t < b) {
+                            best = Some(t);
                         }
                     }
                 }
@@ -167,44 +173,48 @@ impl CollisionWorld {
         }
         best
     }
+}
 
-    fn hit_instance(&self, mesh: &CollisionMesh, inst: &Placed, x: f32, y: f32, from_z: f32, max_drop: f32) -> Option<f32> {
-        // Rotación del objeto (el IPL guarda el conjugado) y su inversa para llevar el rayo al espacio local.
-        let r = math::from_quat([-inst.rot[0], -inst.rot[1], -inst.rot[2], inst.rot[3]]);
-        let rot = |v: [f32; 3]| [r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2], r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2], r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2]];
-        let rot_inv = |v: [f32; 3]| [dot([r[0][0], r[0][1], r[0][2]], v), dot([r[1][0], r[1][1], r[1][2]], v), dot([r[2][0], r[2][1], r[2][2]], v)];
+fn hit_instance(mesh: &CollisionMesh, inst: &Placed, o: [f32; 3], d: [f32; 3], max_t: f32) -> Option<f32> {
+    // Rotación del objeto (el IPL guarda el conjugado) y su inversa para llevar el rayo al espacio local.
+    let r = math::from_quat([-inst.rot[0], -inst.rot[1], -inst.rot[2], inst.rot[3]]);
+    let rot = |v: [f32; 3]| [r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2], r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2], r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2]];
+    let rot_inv = |v: [f32; 3]| [dot([r[0][0], r[0][1], r[0][2]], v), dot([r[1][0], r[1][1], r[1][2]], v), dot([r[2][0], r[2][1], r[2][2]], v)];
 
-        // Descarte rápido: el rayo es vertical, así que basta la distancia horizontal al centro de la esfera envolvente.
-        let wc = rot(mesh.bound_center);
-        let (cx, cy) = (inst.pos[0] + wc[0], inst.pos[1] + wc[1]);
-        let (dx, dy) = (x - cx, y - cy);
-        if dx * dx + dy * dy > mesh.bound_radius * mesh.bound_radius {
-            return None;
+    // Descarte rápido: distancia del centro de la esfera envolvente al segmento del rayo.
+    let wc = rot(mesh.bound_center);
+    let c = [inst.pos[0] + wc[0], inst.pos[1] + wc[1], inst.pos[2] + wc[2]];
+    let oc = sub(c, o);
+    let t = dot(oc, d).clamp(0.0, max_t);
+    let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    let q = sub(p, c);
+    if dot(q, q) > mesh.bound_radius * mesh.bound_radius {
+        return None;
+    }
+
+    let lo = rot_inv(sub(o, inst.pos));
+    let ld = rot_inv(d);
+    let mut best_t: Option<f32> = None;
+    let mut consider = |t: f32| {
+        if t <= max_t && best_t.map_or(true, |b| t < b) {
+            best_t = Some(t);
         }
-
-        let o = rot_inv(sub([x, y, from_z], inst.pos));
-        let d = rot_inv([0.0, 0.0, -1.0]);
-        let mut best_t: Option<f32> = None;
-        let mut consider = |t: f32| {
-            if t <= max_drop && best_t.map_or(true, |b| t < b) {
-                best_t = Some(t);
-            }
-        };
-        for tri in &mesh.triangles {
-            let (a, b, c) = (mesh.vertices.get(tri[0] as usize), mesh.vertices.get(tri[1] as usize), mesh.vertices.get(tri[2] as usize));
-            if let (Some(a), Some(b), Some(c)) = (a, b, c) {
-                if let Some(t) = ray_triangle(o, d, *a, *b, *c) {
-                    consider(t);
-                }
-            }
-        }
-        for (lo, hi) in &mesh.boxes {
-            if let Some(t) = ray_box(o, d, *lo, *hi) {
+    };
+    for tri in &mesh.triangles {
+        let (a, b, c) = (mesh.vertices.get(tri[0] as usize), mesh.vertices.get(tri[1] as usize), mesh.vertices.get(tri[2] as usize));
+        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+            if let Some(t) = ray_triangle(lo, ld, *a, *b, *c) {
                 consider(t);
             }
         }
-        best_t.map(|t| from_z - t)
     }
+    for (bl, bh) in &mesh.boxes {
+        // Si el origen ya está dentro de la caja no cuenta (así se puede salir de ella).
+        if let Some(t) = ray_box(lo, ld, *bl, *bh).filter(|t| *t > 1e-4) {
+            consider(t);
+        }
+    }
+    best_t
 }
 
 /// Jugador a pie: posición de los pies y velocidad vertical.
@@ -224,17 +234,44 @@ pub const STEP_UP: f32 = 0.7;
 /// Altura de los ojos sobre los pies.
 pub const EYE_HEIGHT: f32 = 1.7;
 const MAX_DROP: f32 = 400.0;
+/// Radio del cuerpo: distancia a la que se frena ante una pared.
+pub const RADIUS: f32 = 0.35;
 
 impl Player {
     pub fn new(pos: [f32; 3]) -> Self {
         Self { pos, vz: 0.0, on_ground: false, no_ground: false }
     }
 
+    /// ¿Hay una pared en el camino de este desplazamiento? Se lanzan rayos a dos alturas (por encima de lo que
+    /// se puede subir como escalón y a la altura del pecho).
+    fn blocked(&self, world: &CollisionWorld, mx: f32, my: f32) -> bool {
+        let len = (mx * mx + my * my).sqrt();
+        if len < 1e-6 {
+            return false;
+        }
+        let d = [mx / len, my / len, 0.0];
+        [STEP_UP + 0.2, 1.2].iter().any(|h| {
+            let o = [self.pos[0], self.pos[1], self.pos[2] + h];
+            world.raycast(o, d, len + RADIUS).is_some()
+        })
+    }
+
     /// Avanza `dt` segundos con la velocidad horizontal deseada `wish` (m/s). `jump` solo funciona sobre el suelo.
     pub fn step(&mut self, world: &CollisionWorld, wish: [f32; 2], dt: f32, jump: bool) {
         let dt = dt.clamp(0.0, 0.1);
-        self.pos[0] += wish[0] * dt;
-        self.pos[1] += wish[1] * dt;
+        let (mx, my) = (wish[0] * dt, wish[1] * dt);
+        // Si el movimiento completo choca con una pared se prueba cada eje por separado (así se desliza).
+        if !self.blocked(world, mx, my) {
+            self.pos[0] += mx;
+            self.pos[1] += my;
+        } else {
+            if !self.blocked(world, mx, 0.0) {
+                self.pos[0] += mx;
+            }
+            if !self.blocked(world, 0.0, my) {
+                self.pos[1] += my;
+            }
+        }
         if jump && self.on_ground {
             self.vz = JUMP_SPEED;
             self.on_ground = false;
@@ -381,6 +418,38 @@ mod tests {
             p.step(&w, [0.0, 0.0], 0.016, false);
         }
         assert!(p.no_ground && p.pos[2] == 30.0, "no cae al vacío");
+    }
+
+    #[test]
+    fn player_is_stopped_by_walls_and_slides_along_them() {
+        let mut w = world_with_floor_at([0.0, 0.0, 0.0], ID);
+        // Pared en x = 3 (cuadrado de 20 x 20 en el plano YZ, de y -10 a 10 y z 5 a 25).
+        let wall = ColModel { vertices: vec![[3.0, -10.0, 5.0], [3.0, 10.0, 5.0], [3.0, 10.0, 25.0], [3.0, -10.0, 25.0]], triangles: vec![[0, 1, 2], [0, 2, 3]], ..Default::default() };
+        w.add_mesh(9, CollisionMesh::from_col(&wall));
+        w.add_cell(cell_of(0.0, 0.0), vec![Placed { model: 1, pos: [0.0, 0.0, 0.0], rot: ID }, Placed { model: 9, pos: [0.0, 0.0, 0.0], rot: ID }]);
+        let mut p = Player::new([0.0, 0.0, 5.0]);
+        p.on_ground = true;
+        for _ in 0..200 {
+            p.step(&w, [5.0, 0.0], 0.016, false);
+        }
+        assert!(p.pos[0] < 3.0 && p.pos[0] > 2.0, "se queda delante de la pared: {p:?}");
+        // En diagonal contra la pared: no avanza en x pero sí se desliza en y.
+        let y0 = p.pos[1];
+        for _ in 0..100 {
+            p.step(&w, [3.0, 3.0], 0.016, false);
+        }
+        assert!(p.pos[0] < 3.0 && p.pos[1] > y0 + 2.0, "{p:?}");
+    }
+
+    #[test]
+    fn raycast_horizontal_hits_boxes_and_ignores_origin_inside() {
+        let mut w = CollisionWorld::default();
+        let b = ColModel { boxes: vec![([5.0, -1.0, 0.0], [6.0, 1.0, 3.0])], ..Default::default() };
+        w.add_mesh(1, CollisionMesh::from_col(&b));
+        w.add_cell((0, 0), vec![Placed { model: 1, pos: [0.0, 0.0, 0.0], rot: ID }]);
+        assert!((w.raycast([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0).unwrap() - 5.0).abs() < 1e-4);
+        assert!(w.raycast([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 4.0).is_none());
+        assert!(w.raycast([5.5, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0).is_none(), "dentro de la caja: se puede salir");
     }
 
     #[test]

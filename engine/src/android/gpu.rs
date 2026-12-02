@@ -803,7 +803,7 @@ impl Gpu {
                     world.images.remove(&id);
                 }
             }
-            StreamMsg::Failed(_) | StreamMsg::Debug(_) | StreamMsg::AddCollision(_) => {}
+            StreamMsg::Failed(_) | StreamMsg::Debug(_) | StreamMsg::Stats(_) | StreamMsg::AddCollision(_) => {}
         }
     }
 
