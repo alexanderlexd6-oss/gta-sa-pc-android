@@ -241,6 +241,8 @@ pub struct Streamer {
     txd_parents: HashMap<String, String>,
     /// Textura (minúsculas) -> TXD que la contiene, de todos los TXD de gta3.img (para las que no están en el propio ni en sus padres).
     tex_index: HashMap<String, String>,
+    /// Resumen de lo leído del mapa (IPL que fallaron, instancias sin definición).
+    world_summary: String,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -299,7 +301,18 @@ impl Streamer {
                 reach.insert(*cell, r - CELL_SIZE * 0.5);
             }
         }
+        let total_inst = w.text_instances.len() + w.binary_instances.len();
+        let unresolved = w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| !w.defs.contains_key(&i.id)).count();
+        let world_summary = format!(
+            "IPL BINARIOS {} FALLOS {} SIN DEFINICION {}/{} {}",
+            w.binary_files,
+            w.binary_failed,
+            unresolved,
+            total_inst,
+            w.binary_first_error.clone().unwrap_or_default().to_ascii_uppercase()
+        );
         let mut s = Self {
+            world_summary,
             defs: w.defs,
             cells,
             lod_cells,
@@ -461,7 +474,7 @@ impl Streamer {
         const NAMES: [&str; 5] = ["SIN DFF", "GRANDE", "LECTURA", "FORMATO", "VACIO"];
         let total: usize = self.fail_counts.iter().sum();
         let parts: Vec<String> = NAMES.iter().zip(self.fail_counts).filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k} {n}")).collect();
-        let mut s = format!("MODELOS FALLIDOS {total} ({}) {}", parts.join(", "), self.fail_examples.join(" "));
+        let mut s = format!("{}  MODELOS FALLIDOS {total} ({}) {}", self.world_summary, parts.join(", "), self.fail_examples.join(" "));
         if !self.missing_tex.is_empty() {
             let ex: Vec<&str> = self.missing_tex.iter().take(5).map(|s| s.as_str()).collect();
             s.push_str(&format!("  TEXTURAS SIN ENCONTRAR {}: {}", self.missing_tex.len(), ex.join(" ").to_ascii_uppercase()));

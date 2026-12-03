@@ -36,18 +36,9 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
 }
 @fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
-    let t = textureSample(tex, samp, in.uv);
-    // Texel casi negro y no del todo opaco = hueco del recorte (hojas, rejas, manchas): no se dibuja.
-    if (max(t.r, max(t.g, t.b)) < 0.20 && t.a < 0.99) { discard; }
-    var alpha = 1.0;
-    if (matu.mode.x > 0.5) {
-        if (c.a < 0.05) { discard; }
-        alpha = c.a;
-    } else if (c.a < 0.5) {
-        discard;
-    }
+    if (c.a < 0.1) { discard; }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
-    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), alpha);
+    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), 1.0);
 }
 struct SkyOut { @builtin(position) p: vec4<f32>, @location(0) ndc_y: f32 };
 @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
@@ -453,7 +444,7 @@ impl Gpu {
                 module: &mesh_shader,
                 entry_point: "fs_mesh",
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -484,7 +475,7 @@ impl Gpu {
                 module: &mesh_shader,
                 entry_point: "fs_mesh",
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
