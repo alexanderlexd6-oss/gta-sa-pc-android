@@ -239,6 +239,8 @@ pub struct Streamer {
     next_image: u32,
     txd_cache: HashMap<String, Option<Vec<u8>>>,
     txd_parents: HashMap<String, String>,
+    /// Textura (minúsculas) -> TXD que la contiene, de todos los TXD de gta3.img (para las que no están en el propio ni en sus padres).
+    tex_index: HashMap<String, String>,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -297,7 +299,7 @@ impl Streamer {
                 reach.insert(*cell, r - CELL_SIZE * 0.5);
             }
         }
-        Ok(Self {
+        let mut s = Self {
             defs: w.defs,
             cells,
             lod_cells,
@@ -320,7 +322,48 @@ impl Streamer {
             missing_tex: Default::default(),
             fail_examples: Vec::new(),
             fail_dirty: false,
-        })
+            tex_index: HashMap::new(),
+        };
+        s.build_tex_index();
+        Ok(s)
+    }
+
+    /// Índice textura -> TXD. La primera vez recorre todos los TXD (tarda) y lo guarda en un archivo; después lo lee de ahí.
+    fn build_tex_index(&mut self) {
+        const CACHE: &str = "/storage/emulated/0/GTASA-engine-logs/texindex.txt";
+        let expected = self.txds.len();
+        if let Ok(text) = std::fs::read_to_string(CACHE) {
+            let mut lines = text.lines();
+            if lines.next() == Some(&format!("txds {expected}")) {
+                for l in lines {
+                    if let Some((t, x)) = l.split_once('\t') {
+                        self.tex_index.insert(t.to_string(), x.to_string());
+                    }
+                }
+                if !self.tex_index.is_empty() {
+                    return;
+                }
+            }
+        }
+        let mut keys: Vec<String> = self.txds.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            let Some(bytes) = self.txd_bytes(&k) else { continue };
+            if let Ok(list) = crate::txd::parse_txd(&bytes) {
+                for t in list {
+                    self.tex_index.entry(t.name.to_ascii_lowercase()).or_insert_with(|| k.clone());
+                }
+            }
+        }
+        self.txd_cache.clear();
+        let mut out = format!("txds {expected}\n");
+        let mut rows: Vec<(&String, &String)> = self.tex_index.iter().collect();
+        rows.sort();
+        for (t, x) in rows {
+            out.push_str(&format!("{t}\t{x}\n"));
+        }
+        let _ = std::fs::create_dir_all("/storage/emulated/0/GTASA-engine-logs");
+        let _ = std::fs::write(CACHE, out);
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -457,10 +500,33 @@ impl Streamer {
             }
         }
         let sources: Vec<&[u8]> = chain.iter().map(|v| v.as_slice()).collect();
-        let Ok(sm) = viewer::build_model(&def.model, &parsed, &sources) else {
+        let Ok(mut sm) = viewer::build_model(&def.model, &parsed, &sources) else {
             self.note_failure(4, &def.model);
             return None;
         };
+        // Texturas que no estaban en el TXD propio ni en sus padres: se buscan en cualquier otro TXD.
+        if !sm.missing.is_empty() && !self.tex_index.is_empty() {
+            let mut extra: Vec<String> = Vec::new();
+            for m in &sm.missing {
+                let name = m.split('[').next().unwrap_or(m).to_ascii_lowercase();
+                if let Some(x) = self.tex_index.get(&name) {
+                    if !extra.contains(x) && *x != txd_key {
+                        extra.push(x.clone());
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                for x in &extra {
+                    if let Some(b) = self.txd_bytes(x) {
+                        chain.push(b);
+                    }
+                }
+                let sources: Vec<&[u8]> = chain.iter().map(|v| v.as_slice()).collect();
+                if let Ok(better) = viewer::build_model(&def.model, &parsed, &sources) {
+                    sm = better;
+                }
+            }
+        }
         for m in &sm.missing {
             let entry = format!("{txd_key}/{m}");
             if self.missing_tex.insert(entry.clone()) {

@@ -38,7 +38,7 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
     let t = textureSample(tex, samp, in.uv);
     // Texel casi negro y no del todo opaco = hueco del recorte (hojas, rejas, manchas): no se dibuja.
-    if (max(t.r, max(t.g, t.b)) < 0.10 && t.a < 0.99) { discard; }
+    if (max(t.r, max(t.g, t.b)) < 0.20 && t.a < 0.99) { discard; }
     var alpha = 1.0;
     if (matu.mode.x > 0.5) {
         if (c.a < 0.05) { discard; }
@@ -249,6 +249,8 @@ pub struct Gpu {
     overlay: Option<Overlay>,
     // Visor 3D
     mesh_pipeline: wgpu::RenderPipeline,
+    /// Mar dibujado al fondo (sin profundidad): nunca tapa el terreno que esté por debajo del nivel del agua.
+    sea_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     mesh_sampler: wgpu::Sampler,
@@ -465,6 +467,37 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
+        let sea_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sea-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: "vs_mesh",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MESH_ATTRS,
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: "fs_mesh",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky-layout"),
             bind_group_layouts: &[&frame_layout],
@@ -520,6 +553,7 @@ impl Gpu {
             mesh_error,
             sky_pipeline,
             mesh_pipeline,
+            sea_pipeline,
             material_layout,
             mesh_sampler,
             frame_buffer,
@@ -1138,8 +1172,8 @@ impl Gpu {
                 pass.set_pipeline(&self.sky_pipeline);
                 pass.set_bind_group(0, &self.frame_bind_group, &[0]);
                 pass.draw(0..3, 0..1);
-                pass.set_pipeline(&self.mesh_pipeline);
-                // Mar: un plano enorme a nivel 0 centrado bajo la cámara.
+                pass.set_pipeline(&self.sea_pipeline);
+                // Mar: un plano enorme a nivel 0 centrado bajo la cámara, como fondo.
                 pass.set_bind_group(0, &world.bind_group, &[(MAX_VISIBLE as u64 * INSTANCE_STRIDE) as u32]);
                 pass.set_vertex_buffer(0, world.water.vertices.slice(..));
                 pass.set_index_buffer(world.water.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1147,6 +1181,7 @@ impl Gpu {
                     pass.set_bind_group(1, &b.bind_group, &[]);
                     pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
                 }
+                pass.set_pipeline(&self.mesh_pipeline);
                 let mut current = i32::MIN;
                 if let (Some(c), Some(_)) = (&self.character, self.char_matrix) {
                     pass.set_bind_group(0, &world.bind_group, &[((MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE) as u32]);
