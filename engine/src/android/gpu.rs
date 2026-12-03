@@ -36,11 +36,14 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
 }
 @fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
+    let t = textureSample(tex, samp, in.uv);
+    // Texel casi negro y no del todo opaco = hueco del recorte (hojas, rejas, manchas): no se dibuja.
+    if (max(t.r, max(t.g, t.b)) < 0.10 && t.a < 0.99) { discard; }
     var alpha = 1.0;
     if (matu.mode.x > 0.5) {
         if (c.a < 0.05) { discard; }
         alpha = c.a;
-    } else if (c.a < 0.1) {
+    } else if (c.a < 0.5) {
         discard;
     }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);

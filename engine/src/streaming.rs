@@ -244,6 +244,8 @@ pub struct Streamer {
     debug_sent: bool,
     /// Modelos no cargados por motivo: sin DFF, demasiado grande, no se pudo leer, formato no soportado, sin geometría útil.
     fail_counts: [usize; 5],
+    /// Texturas que un modelo pide y no se encontraron (o no se pudieron leer), sin repetir.
+    missing_tex: std::collections::BTreeSet<String>,
     fail_examples: Vec<String>,
     fail_dirty: bool,
 }
@@ -315,6 +317,7 @@ impl Streamer {
             pending_debug: None,
             debug_sent: false,
             fail_counts: [0; 5],
+            missing_tex: Default::default(),
             fail_examples: Vec::new(),
             fail_dirty: false,
         })
@@ -415,7 +418,12 @@ impl Streamer {
         const NAMES: [&str; 5] = ["SIN DFF", "GRANDE", "LECTURA", "FORMATO", "VACIO"];
         let total: usize = self.fail_counts.iter().sum();
         let parts: Vec<String> = NAMES.iter().zip(self.fail_counts).filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k} {n}")).collect();
-        format!("MODELOS FALLIDOS {total} ({}) {}", parts.join(", "), self.fail_examples.join(" "))
+        let mut s = format!("MODELOS FALLIDOS {total} ({}) {}", parts.join(", "), self.fail_examples.join(" "));
+        if !self.missing_tex.is_empty() {
+            let ex: Vec<&str> = self.missing_tex.iter().take(5).map(|s| s.as_str()).collect();
+            s.push_str(&format!("  TEXTURAS SIN ENCONTRAR {}: {}", self.missing_tex.len(), ex.join(" ").to_ascii_uppercase()));
+        }
+        s
     }
 
     fn load_model_inner(&mut self, def: &ObjDef) -> Option<(StreamModel, Vec<(u32, Image)>, Vec<u32>)> {
@@ -453,6 +461,18 @@ impl Streamer {
             self.note_failure(4, &def.model);
             return None;
         };
+        for m in &sm.missing {
+            let entry = format!("{txd_key}/{m}");
+            if self.missing_tex.insert(entry.clone()) {
+                self.fail_dirty = true;
+                // Lista completa en un archivo que se puede abrir desde el gestor de archivos.
+                use std::io::Write;
+                let dir = "/storage/emulated/0/GTASA-engine-logs";
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/texturas_faltan.txt")) {
+                    let _ = writeln!(f, "{} (modelo {})", entry, def.model);
+                }
+            }
+        }
         if !self.debug_sent && !sm.debug.is_empty() {
             self.debug_sent = true;
             self.pending_debug = Some(sm.debug.clone());

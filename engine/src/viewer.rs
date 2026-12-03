@@ -227,17 +227,26 @@ fn build_single(name: &str, d: &Dff, gi: usize, txds: &[&[u8]]) -> Result<ShowMo
                     *found
                 } else {
                     let mut got = None;
+                    let mut decode_error: Option<String> = None;
                     if images.len() < MAX_IMAGES {
                         for t in txds {
-                            if let Ok(Some(px)) = txd::decode_texture(t, tex) {
-                                images.push(Image { name: tex.clone(), width: px.width, height: px.height, rgba: px.rgba });
-                                got = Some(images.len() - 1);
-                                break;
+                            match txd::decode_texture(t, tex) {
+                                Ok(Some(px)) => {
+                                    images.push(Image { name: tex.clone(), width: px.width, height: px.height, rgba: px.rgba });
+                                    got = Some(images.len() - 1);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(e) => decode_error = Some(format!("{e:?}")),
                             }
                         }
                     }
                     if got.is_none() {
-                        missing.push(tex.clone());
+                        // Si el TXD la tiene pero no se pudo decodificar, se dice por qué.
+                        missing.push(match decode_error {
+                            Some(e) => format!("{tex}[{}]", e.chars().take(40).collect::<String>()),
+                            None => tex.clone(),
+                        });
                     }
                     by_name.insert(key, got);
                     got
