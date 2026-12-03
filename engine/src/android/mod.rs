@@ -561,9 +561,9 @@ impl App {
         self.player.as_ref()?;
         let name = self.cj_anim.and_then(|i| c.anims.get(i)).map(|a| a.name.to_ascii_uppercase()).unwrap_or_else(|| "POSE DE REPOSO DEL ARCHIVO".into());
         Some(match self.test_anim {
-            Some(i) if i >= c.anims.len() => "PRUEBA: POSE DE REPOSO SIN ANIMACION  (ABAJO IZQ = SIGUIENTE, ABAJO CENTRO = ANTERIOR)".to_string(),
-            Some(i) => format!("PRUEBA DE ANIMACION {}/{}: {}  (ABAJO IZQ = SIGUIENTE, ABAJO CENTRO = ANTERIOR)", i + 1, c.anims.len(), name),
-            None => format!("ANIMACION AUTOMATICA: {}  (ABAJO IZQ = PROBAR UNA POR UNA)", name),
+            Some(i) if i >= c.anims.len() => "PRUEBA: POSE DE REPOSO SIN ANIMACION  (BOTONES ANIM)".to_string(),
+            Some(i) => format!("PRUEBA DE ANIMACION {}/{}: {}  (BOTONES ANIM)", i + 1, c.anims.len(), name),
+            None => format!("ANIMACION AUTOMATICA: {}  (BOTONES ANIM = PROBAR UNA POR UNA)", name),
         })
     }
 
@@ -680,6 +680,10 @@ impl ApplicationHandler for App {
                                     self.touches.clear();
                                     self.held.clear();
                                 }
+                                // Informe: arrastrar con el dedo lo desplaza.
+                                None if g.mode == ViewMode::Report => {
+                                    self.touches.insert(t.id, TouchState { start: (x, y), last: (x, y), left: false, fixed_stick: false });
+                                }
                                 None if g.mode != ViewMode::Map => {
                                     // Fuera del mapa, tocar en cualquier otro sitio cambia de vista como antes.
                                     let m = g.cycle_mode();
@@ -694,10 +698,18 @@ impl ApplicationHandler for App {
                     }
                     TouchPhase::Moved => {
                         if let (Some(ts), Some(g)) = (self.touches.get_mut(&t.id), self.gpu.as_mut()) {
-                            if !ts.left {
-                                g.camera.look(-(x - ts.last.0) * 0.005, -(y - ts.last.1) * 0.005);
+                            if g.mode == ViewMode::Report {
+                                let lines = ((ts.last.1 - y) / 36.0) as i32;
+                                if lines != 0 {
+                                    g.scroll_report(lines);
+                                    ts.last = (x, y);
+                                }
+                            } else {
+                                if !ts.left {
+                                    g.camera.look(-(x - ts.last.0) * 0.005, -(y - ts.last.1) * 0.005);
+                                }
+                                ts.last = (x, y);
                             }
-                            ts.last = (x, y);
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {

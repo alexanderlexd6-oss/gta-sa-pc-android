@@ -67,6 +67,7 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
         UiMode::Report => {
             v.push(it(Button::Gameplay, rect(0.5 * u, h - 1.8 * u, 5.4 * u, 1.3 * u), "VER GAMEPLAY"));
             v.push(it(Button::Capture, rect(w - 4.7 * u, h - 1.8 * u, 4.2 * u, 1.3 * u), "CAPTURA"));
+            v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));
         }
         UiMode::Model => {
             v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));

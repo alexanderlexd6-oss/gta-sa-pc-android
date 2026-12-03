@@ -38,7 +38,7 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
     if (c.a < 0.1) { discard; }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
-    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), 1.0);
+    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), c.a);
 }
 struct SkyOut { @builtin(position) p: vec4<f32>, @location(0) ndc_y: f32 };
 @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
@@ -255,6 +255,8 @@ pub struct Gpu {
     ui_overlay: Option<Overlay>,
     ui_state: Option<crate::touchui::UiState>,
     capture_pending: bool,
+    /// Líneas del informe que se han desplazado hacia arriba.
+    report_scroll: usize,
     capture_note: Option<String>,
     world: Option<GpuWorld>,
     character: Option<GpuChar>,
@@ -438,7 +440,7 @@ impl Gpu {
                 module: &mesh_shader,
                 entry_point: "fs_mesh",
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -519,6 +521,7 @@ impl Gpu {
             ui_overlay: None,
             ui_state: None,
             capture_pending: false,
+            report_scroll: 0,
             capture_note: None,
             world: None,
             character: None,
@@ -587,7 +590,8 @@ impl Gpu {
     fn rebuild_overlay(&mut self) {
         let (w, h) = (self.config.width, self.config.height);
         if let Some((lines, bg)) = &self.screen_text {
-            let rgba = text::render(lines, w, h, *bg, crate::screen::TEXT_FG);
+            let skip = self.report_scroll.min(lines.len().saturating_sub(1));
+            let rgba = text::render(&lines[skip..], w, h, *bg, crate::screen::TEXT_FG);
             self.overlay = Some(self.make_overlay(&rgba, "status-text"));
         }
         let caption = if self.mode == ViewMode::Map { &self.map_caption } else { &self.caption };
@@ -761,6 +765,16 @@ impl Gpu {
         }
         self.rebuild_overlay();
         self.mode
+    }
+
+    /// Desplaza el informe `delta` líneas (positivo = hacia abajo).
+    pub fn scroll_report(&mut self, delta: i32) {
+        let max = self.screen_text.as_ref().map(|(l, _)| l.len().saturating_sub(1)).unwrap_or(0);
+        let n = (self.report_scroll as i32 + delta).clamp(0, max as i32) as usize;
+        if n != self.report_scroll {
+            self.report_scroll = n;
+            self.rebuild_overlay();
+        }
     }
 
     /// Pasa a la vista de gameplay (mapa) si ya hay mapa cargado.
