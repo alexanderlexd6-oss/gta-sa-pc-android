@@ -285,7 +285,7 @@ impl Streamer {
                 Some("col") if e.size < 8 * 1024 * 1024 => {
                     if let Ok(bytes) = img::read_entry(&mut reader, &e) {
                         for ce in col::index_col_file(&bytes) {
-                            let r = bytes.get(ce.start + 32..ce.start + 36).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).filter(|r| r.is_finite() && *r > 0.0);
+                            let r = bytes.get(ce.start..ce.start.saturating_add(ce.len)).and_then(col::bound_radius);
                             radius.insert(ce.name.to_ascii_lowercase(), r.unwrap_or(0.0).min(MAX_REACH));
                             cols.insert(ce.name.to_ascii_lowercase(), (e.clone(), ce));
                         }

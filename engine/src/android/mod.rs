@@ -503,8 +503,15 @@ impl App {
         if let Some(h) = heading {
             self.cj_yaw = h;
         }
+        if let Some(cl) = p.climb {
+            self.cj_yaw = cl.dir[1].atan2(cl.dir[0]);
+        }
         let auto = || -> Option<usize> {
             let pick = |names: &[&str]| names.iter().find_map(|n| c.find_anim(n));
+            if let Some(cl) = p.climb {
+                // Trepar: primero el salto contra el muro y luego el tirón para subir.
+                return if cl.t < cl.dur * 0.55 { pick(&["CLIMB_jump", "CLIMB_idle", "JUMP_launch"]) } else { pick(&["CLIMB_pull", "CLIMB_stand", "JUMP_glide"]) };
+            }
             if !p.on_ground && !p.no_ground {
                 if p.vz > 0.0 { pick(&["JUMP_launch", "JUMP_glide"]) } else { pick(&["JUMP_glide", "JUMP_launch"]) }
             } else if speed > 3.5 {
@@ -524,7 +531,7 @@ impl App {
         self.cj_time += dt;
         // En el aire las animaciones de salto se reproducen una sola vez (no en bucle: parecería un segundo salto) y
         // los pies se quedan a la altura que dicta la física (si no, la propia animación sumaría otra subida).
-        let air = !p.on_ground && !p.no_ground && self.test_anim.is_none();
+        let air = ((!p.on_ground && !p.no_ground) || p.climb.is_some()) && self.test_anim.is_none();
         let dur = chosen.map_or(0.0, |i| c.anim_duration(i));
         let t = if air && dur > 0.02 { self.cj_time.min(dur - 0.01) } else { self.cj_time };
         c.pose_vertices(chosen, t, &mut self.cj_verts);

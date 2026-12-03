@@ -47,6 +47,26 @@ const NAME_AT: usize = 8;
 const BOUNDS_AT: usize = 32;
 const BODY_AT: usize = 72;
 
+/// Radio de la esfera envolvente de una entrada COL (empieza en la magia). Los límites ocupan 40 bytes desde el byte 32
+/// y su orden depende de la versión que se haya usado al exportar, así que se prueban los dos órdenes posibles
+/// (radio, centro, mín, máx) y (mín, máx, centro, radio) y se elige el que cuadra con la caja.
+pub fn bound_radius(entry: &[u8]) -> Option<f32> {
+    let f = |at: usize| entry.get(at..at + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let v = |at: usize| Some([f(at)?, f(at + 4)?, f(at + 8)?]);
+    let diag = |a: [f32; 3], b: [f32; 3]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt() * 0.5;
+    let ok = |r: f32| r.is_finite() && r > 0.0;
+    let mismatch = |r: f32, d: f32| if ok(r) && d > 0.0 { (r - d).abs() / d.max(r) } else { f32::MAX };
+    let a = f(32).map(|r| (r, mismatch(r, diag(v(48).unwrap_or([0.0; 3]), v(60).unwrap_or([0.0; 3])))));
+    let b = f(68).map(|r| (r, mismatch(r, diag(v(32).unwrap_or([0.0; 3]), v(44).unwrap_or([0.0; 3])))));
+    let best = match (a, b) {
+        (Some(a), Some(b)) => if b.1 < a.1 { b } else { a },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        _ => return None,
+    };
+    (ok(best.0) && best.1 < 0.9).then_some(best.0)
+}
+
 /// Ubicación de una entrada dentro de un archivo COL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColEntry {
@@ -373,5 +393,23 @@ mod tests {
         // índice de cara fuera de rango en COL1
         let bad = col1("bad", &V, &[[0, 1, 9]], &[]);
         assert!(matches!(parse_col_entry(&bad), Err(ColError::Malformed(_))));
+    }
+
+    #[test]
+    fn bound_radius_is_read_in_either_layout() {
+        let put = |buf: &mut Vec<u8>, at: usize, vals: &[f32]| {
+            for (k, v) in vals.iter().enumerate() {
+                buf[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        // Orden radio, centro, mín, máx: caja de 20 x 20 x 20 -> radio ~17.3.
+        let mut a = vec![0u8; 80];
+        put(&mut a, 32, &[17.3, 0.0, 0.0, 0.0, -10.0, -10.0, -10.0, 10.0, 10.0, 10.0]);
+        assert!((bound_radius(&a).unwrap() - 17.3).abs() < 1e-3);
+        // Orden mín, máx, centro, radio.
+        let mut b = vec![0u8; 80];
+        put(&mut b, 32, &[-10.0, -10.0, -10.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 17.3]);
+        assert!((bound_radius(&b).unwrap() - 17.3).abs() < 1e-3);
+        assert!(bound_radius(&[0u8; 10]).is_none());
     }
 }

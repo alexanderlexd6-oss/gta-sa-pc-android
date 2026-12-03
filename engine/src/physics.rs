@@ -244,7 +244,21 @@ pub struct Player {
     pub no_ground: bool,
     /// Segundos seguidos sin colisión bajo el jugador.
     pub no_ground_time: f32,
+    /// Trepando un muro: (punto de salida, destino, dirección horizontal, tiempo, duración).
+    pub climb: Option<Climb>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Climb {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub dir: [f32; 2],
+    pub t: f32,
+    pub dur: f32,
+}
+
+/// Altura máxima de un muro que se puede trepar saltando contra él.
+pub const MAX_CLIMB: f32 = 3.0;
 
 /// Tras tanto tiempo sin colisión cargada el jugador cae hasta el nivel del mar (agua) en vez de flotar.
 pub const NO_GROUND_FALLBACK_SECS: f32 = 1.5;
@@ -262,7 +276,7 @@ pub const RADIUS: f32 = 0.35;
 
 impl Player {
     pub fn new(pos: [f32; 3]) -> Self {
-        Self { pos, vz: 0.0, on_ground: false, no_ground: false, no_ground_time: 0.0 }
+        Self { pos, vz: 0.0, on_ground: false, no_ground: false, no_ground_time: 0.0, climb: None }
     }
 
     /// ¿Hay una pared en el camino de este desplazamiento? Se lanzan rayos a dos alturas (por encima de lo que
@@ -279,9 +293,54 @@ impl Player {
         })
     }
 
+    /// ¿Hay un muro delante con un borde de hasta `MAX_CLIMB` metros por encima de los pies? Devuelve el destino.
+    fn find_climb(&self, world: &CollisionWorld, wish: [f32; 2]) -> Option<Climb> {
+        let len = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
+        if len < 0.1 {
+            return None;
+        }
+        let d = [wish[0] / len, wish[1] / len];
+        let chest = [self.pos[0], self.pos[1], self.pos[2] + 1.0];
+        let hit = world.raycast(chest, [d[0], d[1], 0.0], 1.2)?;
+        let (tx, ty) = (self.pos[0] + d[0] * (hit + 0.5), self.pos[1] + d[1] * (hit + 0.5));
+        let top = world.ground_height(tx, ty, self.pos[2] + MAX_CLIMB + 0.3, MAX_CLIMB + 0.3)?;
+        let rise = top - self.pos[2];
+        if rise <= STEP_UP || rise > MAX_CLIMB {
+            return None;
+        }
+        // Encima tiene que haber hueco para el cuerpo.
+        let head = [self.pos[0], self.pos[1], top + 1.0];
+        if world.raycast(head, [d[0], d[1], 0.0], hit + 0.5).is_some() {
+            return None;
+        }
+        Some(Climb { from: self.pos, to: [tx, ty, top], dir: d, t: 0.0, dur: 0.7 + 0.35 * rise })
+    }
+
     /// Avanza `dt` segundos con la velocidad horizontal deseada `wish` (m/s). `jump` solo funciona sobre el suelo.
     pub fn step(&mut self, world: &CollisionWorld, wish: [f32; 2], dt: f32, jump: bool) {
         let dt = dt.clamp(0.0, 0.1);
+        if let Some(mut c) = self.climb {
+            c.t += dt;
+            let k = (c.t / c.dur).clamp(0.0, 1.0);
+            // Primero sube casi recto, luego pasa por encima del borde.
+            let up = (k * 1.6).min(1.0);
+            let fwd = ((k - 0.5) * 2.0).clamp(0.0, 1.0);
+            self.pos = [
+                c.from[0] + (c.to[0] - c.from[0]) * fwd,
+                c.from[1] + (c.to[1] - c.from[1]) * fwd,
+                c.from[2] + (c.to[2] - c.from[2]) * up,
+            ];
+            self.vz = 0.0;
+            self.on_ground = true;
+            self.climb = if c.t >= c.dur { None } else { Some(c) };
+            return;
+        }
+        if jump && self.on_ground {
+            if let Some(c) = self.find_climb(world, wish) {
+                self.climb = Some(c);
+                return;
+            }
+        }
         let (mx, my) = (wish[0] * dt, wish[1] * dt);
         // Si el movimiento completo choca con una pared se prueba cada eje por separado (así se desliza).
         if !self.blocked(world, mx, my) {
@@ -511,5 +570,30 @@ mod tests {
             p.step(&w, [3.0, 0.0], 0.016, false);
         }
         assert!(p.pos[0] > 12.0 && (p.pos[2] - 5.5).abs() < 1e-3, "sube el escalón de 0.5 m: {p:?}");
+    }
+
+    #[test]
+    fn player_climbs_a_wall_when_jumping_against_it() {
+        // Suelo a z = 0 y un bloque (muro de 2 m) hacia +x desde x = 2.
+        let mut w = CollisionWorld::default();
+        w.add_mesh(1, floor_mesh());
+        let slab = ColModel {
+            vertices: vec![[2.0, -10.0, 2.0], [12.0, -10.0, 2.0], [12.0, 10.0, 2.0], [2.0, 10.0, 2.0], [2.0, -10.0, 0.0], [2.0, 10.0, 0.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [4, 0, 3], [4, 3, 5]],
+            ..Default::default()
+        };
+        w.add_mesh(7, CollisionMesh::from_col(&slab));
+        w.add_cell(cell_of(0.0, 0.0), vec![Placed { model: 1, pos: [0.0, 0.0, -5.0], rot: ID }, Placed { model: 7, pos: [0.0, 0.0, 0.0], rot: ID }]);
+        let mut p = Player::new([1.0, 0.0, 0.0]);
+        for _ in 0..30 {
+            p.step(&w, [0.0, 0.0], 0.016, false);
+        }
+        assert!(p.on_ground && p.pos[2].abs() < 0.05, "p={:?}", p);
+        p.step(&w, [3.0, 0.0], 0.016, true);
+        assert!(p.climb.is_some(), "debe empezar a trepar");
+        for _ in 0..200 {
+            p.step(&w, [0.0, 0.0], 0.016, false);
+        }
+        assert!(p.climb.is_none() && p.pos[0] > 2.0 && (p.pos[2] - 2.0).abs() < 0.1, "pos={:?}", p.pos);
     }
 }

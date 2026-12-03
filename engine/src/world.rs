@@ -86,7 +86,17 @@ fn parse_obj_line(line: &str, timed: bool) -> Option<ObjDef> {
     Some(ObjDef { id, model: f[1].to_string(), txd: f[2].to_string(), draw_dist: dist, flags, timed, hours })
 }
 
-/// Lee las secciones `objs` y `tobj` de un IDE.
+/// Línea de la sección `anim` (objetos animados): id, modelo, txd, animación, distancia, flags.
+fn parse_anim_line(line: &str) -> Option<ObjDef> {
+    let f = fields(line);
+    if f.len() < 6 {
+        return None;
+    }
+    let id: i32 = f[0].parse().ok()?;
+    Some(ObjDef { id, model: f[1].to_string(), txd: f[2].to_string(), draw_dist: f[4].parse::<f32>().ok()?, flags: f[f.len() - 1].parse::<u32>().ok()?, timed: false, hours: None })
+}
+
+/// Lee las secciones `objs`, `tobj` y `anim` de un IDE.
 pub fn parse_ide(text: &str) -> Vec<ObjDef> {
     let mut out = Vec::new();
     let mut section: Option<String> = None;
@@ -102,6 +112,10 @@ pub fn parse_ide(text: &str) -> Vec<ObjDef> {
                     section = None;
                 } else if s == "objs" || s == "tobj" {
                     if let Some(d) = parse_obj_line(line, s == "tobj") {
+                        out.push(d);
+                    }
+                } else if s == "anim" {
+                    if let Some(d) = parse_anim_line(line) {
                         out.push(d);
                     }
                 }
@@ -483,5 +497,12 @@ Child, Parent # c
 end
 ");
         assert_eq!(v, vec![("child".to_string(), "parent".to_string())]);
+    }
+
+    #[test]
+    fn anim_section_objects_are_defined() {
+        let v = parse_ide("anim\n1655, crane, txd, crane_anim, 299, 0\nend\n");
+        assert_eq!(v.len(), 1);
+        assert_eq!((v[0].id, v[0].draw_dist), (1655, 299.0));
     }
 }
