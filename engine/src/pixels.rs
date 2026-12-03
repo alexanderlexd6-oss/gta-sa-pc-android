@@ -105,6 +105,22 @@ pub fn expand16(fmt: &str, v: u16) -> [u8; 4] {
     }
 }
 
+/// ¿La textura tiene transparencia "suave" (degradados, como calcomanías de suelo, manchas o marcas de ruedas)?
+/// Las hojas y rejas son de todo o nada y se dibujan recortadas; las suaves se mezclan con el fondo.
+pub fn has_soft_alpha(rgba: &[u8]) -> bool {
+    let (mut non_opaque, mut soft, mut total) = (0usize, 0usize, 0usize);
+    for p in rgba.chunks_exact(4) {
+        total += 1;
+        if p[3] < 230 {
+            non_opaque += 1;
+            if p[3] > 20 {
+                soft += 1;
+            }
+        }
+    }
+    total > 0 && non_opaque * 100 >= total && soft * 10 > non_opaque * 6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +186,15 @@ mod tests {
         assert_eq!(expand16("1555", 0x0000)[3], 0);
         assert_eq!(expand16("4444", 0xF00F), [0, 0, 255, 255]);
         assert_eq!(expand16("555", 0x7C00), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn soft_alpha_is_told_apart_from_cutouts() {
+        let cutout: Vec<u8> = (0..400).flat_map(|i| if i % 2 == 0 { [10, 90, 10, 255] } else { [0, 0, 0, 0] }).collect();
+        assert!(!has_soft_alpha(&cutout));
+        let decal: Vec<u8> = (0..400).flat_map(|i| [0, 0, 0, (i % 200) as u8 + 20]).collect();
+        assert!(has_soft_alpha(&decal));
+        let opaque = vec![255u8; 400];
+        assert!(!has_soft_alpha(&opaque));
     }
 }

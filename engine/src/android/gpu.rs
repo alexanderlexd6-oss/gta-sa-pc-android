@@ -20,7 +20,7 @@ const MESH_SHADER: &str = r#"
 // Uniforme por instancia: matriz, color de niebla (rgb), parámetros (inicio, fin, horizonte, 0).
 struct FrameU { mvp: mat4x4<f32>, fog_color: vec4<f32>, fog: vec4<f32> };
 @group(0) @binding(0) var<uniform> frame_u: FrameU;
-struct MatU { tint: vec4<f32> };
+struct MatU { tint: vec4<f32>, mode: vec4<f32> };
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(1) @binding(2) var<uniform> matu: MatU;
@@ -36,9 +36,15 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
 }
 @fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
-    if (c.a < 0.1) { discard; }
+    var alpha = 1.0;
+    if (matu.mode.x > 0.5) {
+        if (c.a < 0.05) { discard; }
+        alpha = c.a;
+    } else if (c.a < 0.3) {
+        discard;
+    }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
-    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), c.a);
+    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), alpha);
 }
 struct SkyOut { @builtin(position) p: vec4<f32>, @location(0) ndc_y: f32 };
 @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
@@ -127,6 +133,8 @@ struct GpuWorld {
     models: HashMap<i32, GpuMapModel>,
     /// Textura, vista y bytes que ocupa en memoria de vídeo.
     images: HashMap<u32, (wgpu::Texture, wgpu::TextureView, usize)>,
+    /// Imágenes con transparencia suave (se mezclan en vez de recortarse).
+    soft: std::collections::HashSet<u32>,
     /// Plano de mar a nivel 0 que sigue a la cámara.
     water: GpuMapModel,
     cells: HashMap<(i32, i32), Vec<(GpuInst, Cullable)>>,
@@ -678,7 +686,8 @@ impl Gpu {
         let mut buffers = Vec::new();
         let mut batches = Vec::new();
         for b in &m.batches {
-            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
+            let soft = b.image.and_then(|i| m.images.get(i)).is_some_and(|im| crate::pixels::has_soft_alpha(&im.rgba));
+            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0, if soft { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
             let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material-color"),
                 contents: &color,
@@ -841,6 +850,7 @@ impl Gpu {
             water,
             models: HashMap::new(),
             images: HashMap::new(),
+            soft: std::collections::HashSet::new(),
             cells: HashMap::new(),
             flat: Vec::new(),
             cull: Vec::new(),
@@ -876,6 +886,9 @@ impl Gpu {
             StreamMsg::AddImages(list) => {
                 for (id, im) in list {
                     let (t, v) = create_rgba_texture(&self.device, &self.queue, im.width, im.height, &im.rgba);
+                    if crate::pixels::has_soft_alpha(&im.rgba) {
+                        world.soft.insert(id);
+                    }
                     world.images.insert(id, (t, v, im.rgba.len()));
                 }
             }
@@ -934,7 +947,7 @@ impl Gpu {
             contents: &ibytes,
             usage: wgpu::BufferUsages::INDEX,
         });
-        let color = f32_bytes(&[0.10, 0.30, 0.48, 1.0]);
+        let color = f32_bytes(&[0.10, 0.30, 0.48, 1.0, 0.0, 0.0, 0.0, 0.0]);
         let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("water-color"),
             contents: &color,
@@ -979,7 +992,8 @@ impl Gpu {
         let mut buffers = Vec::new();
         let mut batches = Vec::new();
         for b in &m.batches {
-            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0]);
+            let soft = b.image.is_some_and(|i| world.soft.contains(&(i as u32)));
+            let color = f32_bytes(&[b.color[0] as f32 / 255.0, b.color[1] as f32 / 255.0, b.color[2] as f32 / 255.0, b.color[3] as f32 / 255.0, if soft { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
             let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("world-material-color"),
                 contents: &color,
