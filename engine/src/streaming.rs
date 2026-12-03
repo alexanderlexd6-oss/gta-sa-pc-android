@@ -522,7 +522,8 @@ impl Streamer {
             let mut extra: Vec<String> = Vec::new();
             for m in &sm.missing {
                 let name = m.split('[').next().unwrap_or(m).to_ascii_lowercase();
-                if let Some(x) = self.tex_index.get(&name) {
+                let found = self.tex_index.get(&name).or_else(|| viewer::lod_free_name(&name).and_then(|n| self.tex_index.get(&n)));
+                if let Some(x) = found {
                     if !extra.contains(x) && *x != txd_key {
                         extra.push(x.clone());
                     }

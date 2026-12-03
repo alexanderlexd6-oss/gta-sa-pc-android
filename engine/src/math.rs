@@ -15,6 +15,34 @@ pub fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
     r
 }
 
+/// Inversa de una matriz afín (parte 3x3 cualquiera invertible + traslación). `None` si no es invertible.
+pub fn invert_affine(m: &Mat4) -> Option<Mat4> {
+    // Columnas a, b, c de la parte 3x3 (m[col][fila]).
+    let (a, b, c) = (m[0], m[1], m[2]);
+    let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let id = 1.0 / det;
+    // Inversa de la 3x3 (fila r, columna k) -> se guarda como columna k, fila r.
+    let r = [
+        [(b[1] * c[2] - b[2] * c[1]) * id, (c[0] * b[2] - b[0] * c[2]) * id, (b[0] * c[1] - c[0] * b[1]) * id],
+        [(c[1] * a[2] - a[1] * c[2]) * id, (a[0] * c[2] - c[0] * a[2]) * id, (c[0] * a[1] - a[0] * c[1]) * id],
+        [(a[1] * b[2] - b[1] * a[2]) * id, (b[0] * a[2] - a[0] * b[2]) * id, (a[0] * b[1] - b[0] * a[1]) * id],
+    ];
+    let t = m[3];
+    let mut out = IDENTITY;
+    for row in 0..3 {
+        for col in 0..3 {
+            out[col][row] = r[row][col];
+        }
+    }
+    for row in 0..3 {
+        out[3][row] = -(r[row][0] * t[0] + r[row][1] * t[1] + r[row][2] * t[2]);
+    }
+    Some(out)
+}
+
 pub fn transform(m: &Mat4, v: [f32; 4]) -> [f32; 4] {
     let mut r = [0.0f32; 4];
     for (row, o) in r.iter_mut().enumerate() {
@@ -157,5 +185,22 @@ mod tests {
         // El IPL guarda el conjugado: el mismo cuaternión da el giro contrario.
         let p = placement([10.0, 20.0, 30.0], [0.0, 0.0, s, s]);
         assert!(close(transform(&p, [1.0, 0.0, 0.0, 1.0]), [10.0, 19.0, 30.0, 1.0]));
+    }
+
+    #[test]
+    fn invert_affine_undoes_rotation_and_translation() {
+        let mut m = IDENTITY;
+        m[0] = [0.0, 1.0, 0.0, 0.0];
+        m[1] = [-2.0, 0.0, 0.0, 0.0];
+        m[2] = [0.0, 0.0, 3.0, 0.0];
+        m[3] = [5.0, -6.0, 7.0, 1.0];
+        let inv = invert_affine(&m).unwrap();
+        let p = mul(&m, &inv);
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!((p[c][r] - IDENTITY[c][r]).abs() < 1e-5, "{p:?}");
+            }
+        }
+        assert!(invert_affine(&[[0.0; 4]; 4]).is_none());
     }
 }

@@ -245,6 +245,14 @@ pub fn load_character(game_dir: &Path) -> Result<Character, String> {
         report.push(format!("CJ SIN TEXTURA: {}", m.into_iter().take(8).collect::<Vec<_>>().join(" ").to_ascii_uppercase()));
     }
 
+    let mut rig = rig;
+    // Se rehace el reposo del esqueleto con las matrices de enlace de las piezas del cuerpo: así CJ no sale deformado.
+    let mut binds: Vec<(i32, math::Mat4)> = Vec::new();
+    for p in &part_skins {
+        binds.extend(p.ids.iter().copied().zip(p.inverse.iter().copied()));
+    }
+    let rebound = rig.rebind(&binds);
+    report.push(format!("CJ: ESQUELETO REHECHO CON LA MALLA ({rebound} HUESOS)"));
     let (anims, flip) = match find_ci(game_dir, "anim/ped.ifp").map(std::fs::read) {
         None => {
             report.push("ANIMACIONES: NO SE ENCONTRO ANIM/PED.IFP".into());

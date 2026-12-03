@@ -147,6 +147,13 @@ fn is_identity(m: &math::Mat4) -> bool {
 
 /// Construye el modelo a dibujar. `txds` son los diccionarios donde buscar texturas, por orden.
 /// Si el DFF tiene varias partes visibles (átomos), se dibujan todas, cada una en la posición de su frame.
+/// "gaz18law2_lod" -> "gaz18law2" (y lo mismo con "lod" pegado al final).
+pub fn lod_free_name(name: &str) -> Option<String> {
+    let low = name.to_ascii_lowercase();
+    let stem = low.strip_suffix("_lod").or_else(|| low.strip_suffix("lod"))?;
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, String> {
     let parts = visible_atomics(d);
     if parts.len() > 1 {
@@ -229,8 +236,11 @@ fn build_single(name: &str, d: &Dff, gi: usize, txds: &[&[u8]]) -> Result<ShowMo
                     let mut got = None;
                     let mut decode_error: Option<String> = None;
                     if images.len() < MAX_IMAGES {
-                        for t in txds {
-                            match txd::decode_texture(t, tex) {
+                        // Los modelos LOD piden a veces "nombre_lod" y la textura se llama solo "nombre".
+                        let alt = lod_free_name(tex);
+                        let names: Vec<&str> = std::iter::once(tex.as_str()).chain(alt.as_deref()).collect();
+                        for (t, n) in txds.iter().flat_map(|t| names.iter().map(move |n| (*t, *n))) {
+                            match txd::decode_texture(t, n) {
                                 Ok(Some(px)) => {
                                     images.push(Image { name: tex.clone(), width: px.width, height: px.height, rgba: px.rgba });
                                     got = Some(images.len() - 1);
@@ -489,5 +499,13 @@ mod tests {
         let m = build_model("a", &d, &[]).unwrap();
         assert_eq!(m.vertices.len(), 3);
         assert_eq!(m.vertices[0].pos[2], 0.0);
+    }
+
+    #[test]
+    fn lod_suffix_is_stripped() {
+        assert_eq!(lod_free_name("GAZ18LAW2_LOD").as_deref(), Some("gaz18law2"));
+        assert_eq!(lod_free_name("wall1lod").as_deref(), Some("wall1"));
+        assert_eq!(lod_free_name("wall1"), None);
+        assert_eq!(lod_free_name("lod"), None);
     }
 }

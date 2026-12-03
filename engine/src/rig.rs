@@ -113,6 +113,46 @@ impl Rig {
         Ok((Rig { frames: d.frame_nodes.clone(), bone_frames, inverse, frame_of_bone_id, ids }, gi))
     }
 
+    /// Rehace la pose de reposo del esqueleto a partir de las matrices inversas de enlace (bind) de una malla:
+    /// el mundo de cada hueso en reposo es la inversa de su matriz, y de ahí sale su matriz local respecto al padre.
+    /// Así el reposo coincide exactamente con la malla; las animaciones solo sustituyen rotaciones sobre esa base.
+    pub fn rebind(&mut self, binds: &[(i32, Mat4)]) -> usize {
+        let mut bind_world: HashMap<i32, Mat4> = HashMap::new();
+        for (id, inv) in binds {
+            if let Some(w) = math::invert_affine(inv) {
+                bind_world.entry(*id).or_insert(w);
+            }
+        }
+        let mut rest_world: Vec<Mat4> = Vec::with_capacity(self.frames.len());
+        let mut changed = 0;
+        for i in 0..self.frames.len() {
+            let parent_world = if self.frames[i].parent >= 0 && (self.frames[i].parent as usize) < i { Some(rest_world[self.frames[i].parent as usize]) } else { None };
+            let target = self.frames[i].bone_id.and_then(|id| bind_world.get(&id).copied());
+            let world = match target {
+                Some(w) => {
+                    let local = match parent_world.and_then(|p| math::invert_affine(&p)) {
+                        Some(pi) => math::mul(&pi, &w),
+                        None => w,
+                    };
+                    let f = &mut self.frames[i];
+                    f.rot = [local[0][0], local[0][1], local[0][2], local[1][0], local[1][1], local[1][2], local[2][0], local[2][1], local[2][2]];
+                    f.pos = [local[3][0], local[3][1], local[3][2]];
+                    changed += 1;
+                    w
+                }
+                None => {
+                    let local = mat_from_rows(self.frames[i].rot, self.frames[i].pos);
+                    match parent_world {
+                        Some(p) => math::mul(&p, &local),
+                        None => local,
+                    }
+                }
+            };
+            rest_world.push(world);
+        }
+        changed
+    }
+
     pub fn bone_ids(&self) -> &[i32] {
         &self.ids
     }
@@ -264,6 +304,27 @@ mod tests {
         for (a, b) in out.iter().zip(&g.positions) {
             for k in 0..3 {
                 assert!((a[k] - b[k]).abs() < 1e-5, "{out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rebind_makes_rest_pose_equal_to_the_mesh_bind_pose() {
+        let d = arm();
+        let (mut rig, gi) = Rig::new(&d).unwrap();
+        // Se desplaza el esqueleto de reposo (como si el archivo del esqueleto no coincidiera con la malla)...
+        for f in rig.frames.iter_mut() {
+            f.pos[0] += 3.0;
+        }
+        let binds: Vec<(i32, Mat4)> = rig.ids.iter().copied().zip(d.geometries[gi].skin.as_ref().unwrap().inverse.iter().map(mat_from_16)).collect();
+        assert!(rig.rebind(&binds) > 0);
+        let bones = rig.bone_matrices(None);
+        let g = &d.geometries[gi];
+        let mut out = Vec::new();
+        skin_vertices(&g.positions, g.skin.as_ref().unwrap(), &bones, &mut out);
+        for (a, b) in out.iter().zip(&g.positions) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() < 1e-4, "{out:?}");
             }
         }
     }
