@@ -111,6 +111,31 @@ pub fn parse_ide(text: &str) -> Vec<ObjDef> {
     out
 }
 
+/// Lee la sección `txdp` de un IDE: pares (hijo, padre). Un TXD hijo usa también las texturas de su padre.
+pub fn parse_txd_parents(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_txdp = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_txdp {
+            in_txdp = line.eq_ignore_ascii_case("txdp");
+            continue;
+        }
+        if line.eq_ignore_ascii_case("end") {
+            in_txdp = false;
+            continue;
+        }
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        if f.len() >= 2 && !f[0].is_empty() && !f[1].is_empty() {
+            out.push((f[0].to_ascii_lowercase(), f[1].to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Inst {
     pub id: i32,
@@ -194,6 +219,8 @@ pub struct World {
     pub ide_missing: Vec<String>,
     pub defs: HashMap<i32, ObjDef>,
     pub timed_defs: usize,
+    /// TXD hijo -> TXD padre (en minúsculas).
+    pub txd_parents: HashMap<String, String>,
     pub ipl_listed: usize,
     pub ipl_missing: Vec<String>,
     pub text_instances: Vec<Inst>,
@@ -216,6 +243,7 @@ pub fn load_world(game_dir: &Path) -> Result<World, String> {
     for rel in &dat.ide {
         match find_ci(game_dir, rel).and_then(|p| read_text(&p)) {
             Some(t) => {
+                w.txd_parents.extend(parse_txd_parents(&t));
                 for d in parse_ide(&t) {
                     if d.timed {
                         w.timed_defs += 1;
@@ -443,5 +471,17 @@ mod tests {
         assert!(hour_visible((20, 6), 23) && hour_visible((20, 6), 3) && !hour_visible((20, 6), 12));
         assert!(hour_visible((6, 20), 12) && !hour_visible((6, 20), 23));
         assert!(hour_visible((0, 0), 5), "sin horario real: siempre");
+    }
+
+    #[test]
+    fn txd_parents_are_read_and_lowercased() {
+        let v = parse_txd_parents("objs
+1, a, b, 100, 0
+end
+txdp
+Child, Parent # c
+end
+");
+        assert_eq!(v, vec![("child".to_string(), "parent".to_string())]);
     }
 }

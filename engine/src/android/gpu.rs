@@ -40,7 +40,7 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     if (matu.mode.x > 0.5) {
         if (c.a < 0.05) { discard; }
         alpha = c.a;
-    } else if (c.a < 0.3) {
+    } else if (c.a < 0.1) {
         discard;
     }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);

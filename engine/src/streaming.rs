@@ -238,6 +238,7 @@ pub struct Streamer {
     image_keys: HashMap<u32, String>,
     next_image: u32,
     txd_cache: HashMap<String, Option<Vec<u8>>>,
+    txd_parents: HashMap<String, String>,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -310,6 +311,7 @@ impl Streamer {
             image_keys: HashMap::new(),
             next_image: 0,
             txd_cache: HashMap::new(),
+            txd_parents: w.txd_parents,
             pending_debug: None,
             debug_sent: false,
             fail_counts: [0; 5],
@@ -434,8 +436,19 @@ impl Streamer {
             return None;
         };
         let txd_key = def.txd.to_ascii_lowercase();
-        let txd = self.txd_bytes(&txd_key);
-        let sources: Vec<&[u8]> = txd.as_deref().into_iter().collect();
+        // El TXD propio y, detrás, sus padres (las texturas que no están en el propio se buscan en ellos).
+        let mut chain: Vec<Vec<u8>> = Vec::new();
+        let mut key = txd_key.clone();
+        for _ in 0..5 {
+            if let Some(b) = self.txd_bytes(&key) {
+                chain.push(b);
+            }
+            match self.txd_parents.get(&key) {
+                Some(p) if *p != key => key = p.clone(),
+                _ => break,
+            }
+        }
+        let sources: Vec<&[u8]> = chain.iter().map(|v| v.as_slice()).collect();
         let Ok(sm) = viewer::build_model(&def.model, &parsed, &sources) else {
             self.note_failure(4, &def.model);
             return None;

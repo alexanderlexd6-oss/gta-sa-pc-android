@@ -118,7 +118,7 @@ pub fn has_soft_alpha(rgba: &[u8]) -> bool {
             }
         }
     }
-    total > 0 && non_opaque * 100 >= total && soft * 10 > non_opaque * 6
+    total > 0 && non_opaque * 20 >= total && soft * 100 > non_opaque * 85
 }
 
 #[cfg(test)]
