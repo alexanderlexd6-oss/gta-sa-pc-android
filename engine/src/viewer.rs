@@ -217,6 +217,9 @@ pub fn build_vehicle(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<VehicleModel
     for b in body.batches.iter_mut() {
         if let Some(c) = paint_color(b.color) {
             b.color = c;
+        } else if b.image.is_none() && b.color[0].max(b.color[1]).max(b.color[2]) <= 30 {
+            // Cristales: sin mezcla de transparencia se verían negros; se dibujan azul grisáceo oscuro.
+            b.color = [70, 95, 115, 255];
         }
     }
     let mut wheel = build_parts(name, d, &wheel_parts[..wheel_parts.len().min(1)], txds).map_err(|e| format!("rueda: {e}"))?;
