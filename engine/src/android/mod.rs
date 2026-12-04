@@ -192,6 +192,18 @@ impl App {
             if let Some(g) = self.gpu.as_mut() {
                 g.camera = crate::camera::Camera::new([MAP_CENTER[0] - 30.0, MAP_CENTER[1], 60.0], 0.0, -0.2);
             }
+            // Agua real del juego (`data/water.dat`): ríos, estanques y mar a su altura.
+            if let Some(g) = self.gpu.as_mut() {
+                match crate::game::find_ci(&r.dir, "data/water.dat").and_then(|p| std::fs::read(p).ok()) {
+                    Some(b) => {
+                        let zones = crate::water::parse_water_dat(&String::from_utf8_lossy(&b));
+                        let tris = crate::water::triangles(&zones);
+                        logfile::line(&format!("WATER.DAT: {} ZONAS ({} VISIBLES)", zones.len(), zones.iter().filter(|z| z.visible()).count()));
+                        g.set_water_zones(&tris);
+                    }
+                    None => logfile::line("WATER.DAT: no se encontro data/water.dat"),
+                }
+            }
             let (ctx, crx) = mpsc::channel();
             let cdir = r.dir.clone();
             std::thread::spawn(move || {

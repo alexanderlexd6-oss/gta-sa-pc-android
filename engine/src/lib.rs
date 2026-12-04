@@ -24,6 +24,7 @@ pub mod streaming;
 pub mod text;
 pub mod touchui;
 pub mod vehicle;
+pub mod water;
 pub mod txd;
 pub mod viewer;
 pub mod world;
