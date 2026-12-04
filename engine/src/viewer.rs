@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-const MAX_IMAGES: usize = 32;
+const MAX_IMAGES: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vertex {
