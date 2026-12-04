@@ -162,10 +162,12 @@ pub struct Inst {
     pub lod: i32,
 }
 
-/// Instancia del mundo exterior: las de IPL de texto con interior 0 y todas las de los IPL binarios de streaming
-/// (los interiores van en gta_int.img; en los binarios de gta3.img ese campo no marca interiores).
+/// Instancia del mundo exterior. En el IPL de texto el campo "interior" lleva banderas en los bits altos (256, 1024, 4096...)
+/// y el numero de interior en el byte bajo; solo un byte bajo distinto de 0 es un interior de verdad (18 = hotel, etc.).
+/// El 13 aparece en calles y LOD del exterior (Roads05_LAn, LODRoads15_LAn...), asi que tampoco cuenta.
+/// En los IPL binarios de gta3.img ese campo no marca interiores.
 pub fn is_exterior(i: &Inst) -> bool {
-    i.model.is_none() || i.interior == 0
+    i.model.is_none() || i.interior & 0xFF == 0 || i.interior == 13
 }
 
 /// Lee la sección `inst` de un IPL de texto: id, modelo, interior, x, y, z, rx, ry, rz, rw, lod.
@@ -402,6 +404,17 @@ pub fn world_report(game_dir: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interior_flags_in_high_bits_still_count_as_exterior() {
+        let mk = |interior: i32| Inst { id: 1, model: Some("x".into()), interior, pos: [0.0; 3], rot: [0.0, 0.0, 0.0, 1.0], lod: -1 };
+        for ext in [0, 256, 1024, 4096, 13] {
+            assert!(is_exterior(&mk(ext)), "{ext}");
+        }
+        for int in [18, 274, 5] {
+            assert!(!is_exterior(&mk(int)), "{int}");
+        }
+    }
 
     #[test]
     fn gta_dat_lists_ide_and_ipl_with_normalized_paths() {

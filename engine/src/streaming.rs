@@ -305,12 +305,8 @@ impl Streamer {
         for i in w.text_instances.iter().chain(w.binary_instances.iter()) {
             let Some(d) = w.defs.get(&i.id) else { continue };
             if !world::is_exterior(i) {
-                // Una calle con "interior" distinto de 0 sigue siendo calle: se dibuja igual (faltaban tramos enteros).
-                let is_road = d.model.to_ascii_lowercase().contains("road") && i.pos[2] > -20.0 && i.pos[2] < 150.0;
                 dropped.push((d.model.clone(), i.id, i.interior, i.pos));
-                if !is_road {
-                    continue;
-                }
+                continue;
             }
             let target = if d.model.to_ascii_lowercase().starts_with("lod") { &mut lod_cells } else { &mut cells };
             target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot, min_dist: 0.0 });
