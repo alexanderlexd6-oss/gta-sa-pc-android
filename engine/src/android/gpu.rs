@@ -264,6 +264,8 @@ pub struct Gpu {
     capture_note: Option<String>,
     world: Option<GpuWorld>,
     character: Option<GpuChar>,
+    vehicle: Option<(GpuMesh, GpuMesh)>,
+    vehicle_mats: Option<[math::Mat4; 5]>,
     char_matrix: Option<math::Mat4>,
     pub mode: ViewMode,
     pub camera: Camera,
@@ -561,6 +563,8 @@ impl Gpu {
             capture_note: None,
             world: None,
             character: None,
+            vehicle: None,
+            vehicle_mats: None,
             char_matrix: None,
             mode: ViewMode::Report,
             camera: Camera::new([0.0, 0.0, 50.0], 0.0, 0.0),
@@ -768,6 +772,24 @@ impl Gpu {
         self.queue.write_buffer(&c.mesh.vertices, 0, &c.bytes);
     }
 
+    /// Sube el coche (carrocería y una rueda que se dibuja cuatro veces).
+    pub fn set_vehicle(&mut self, body: &ShowModel, wheel: &ShowModel) -> Result<(), String> {
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let b = self.make_mesh(body, false);
+        let w = self.make_mesh(wheel, false);
+        if let Some(e) = pollster::block_on(self.device.pop_error_scope()) {
+            self.vehicle = None;
+            return Err(e.to_string());
+        }
+        self.vehicle = Some((b, w));
+        Ok(())
+    }
+
+    /// Matrices al mundo de la carrocería y de las cuatro ruedas (`None` = no dibujar el coche).
+    pub fn update_vehicle(&mut self, mats: Option<[math::Mat4; 5]>) {
+        self.vehicle_mats = mats;
+    }
+
     pub fn has_model(&self) -> bool {
         self.mesh.is_some()
     }
@@ -860,7 +882,7 @@ impl Gpu {
         }
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world-instances"),
-            size: (MAX_VISIBLE as u64 + 2) * INSTANCE_STRIDE,
+            size: (MAX_VISIBLE as u64 + 7) * INSTANCE_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1140,6 +1162,12 @@ impl Gpu {
                     let mvp = math::mul(&vp, &cm);
                     self.queue.write_buffer(&world.uniform, (MAX_VISIBLE as u64 + 1) * INSTANCE_STRIDE, &frame_uniform(&mvp, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 }
+                if let Some(ms) = self.vehicle_mats {
+                    for (i, m) in ms.iter().enumerate() {
+                        let mvp = math::mul(&vp, m);
+                        self.queue.write_buffer(&world.uniform, (MAX_VISIBLE as u64 + 2 + i as u64) * INSTANCE_STRIDE, &frame_uniform(&mvp, HORIZON_COLOR, FOG_START, FOG_END, horizon));
+                    }
+                }
                 // El cielo se dibuja con su propio uniforme (solo usa color de niebla y horizonte).
                 self.queue.write_buffer(&self.frame_buffer, 0, &frame_uniform(&math::IDENTITY, HORIZON_COLOR, FOG_START, FOG_END, horizon));
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1181,6 +1209,18 @@ impl Gpu {
                     for b in &c.mesh.batches {
                         pass.set_bind_group(1, &b.bind_group, &[]);
                         pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                    }
+                }
+                if let (Some((body, wheel)), Some(_)) = (&self.vehicle, self.vehicle_mats) {
+                    for i in 0..5usize {
+                        let m = if i == 0 { body } else { wheel };
+                        pass.set_bind_group(0, &world.bind_group, &[((MAX_VISIBLE as u64 + 2 + i as u64) * INSTANCE_STRIDE) as u32]);
+                        pass.set_vertex_buffer(0, m.vertices.slice(..));
+                        pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        for b in &m.batches {
+                            pass.set_bind_group(1, &b.bind_group, &[]);
+                            pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                        }
                     }
                 }
                 for (j, &k) in self.visible.iter().enumerate() {

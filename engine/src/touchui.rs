@@ -15,6 +15,9 @@ pub enum Button {
     Mode,
     Capture,
     Gameplay,
+    Enter,
+    Accel,
+    Brake,
 }
 
 /// Qué pantalla se está viendo y qué controles tiene sentido mostrar.
@@ -22,7 +25,15 @@ pub enum Button {
 pub enum UiMode {
     Report,
     Model,
-    Map { walking: bool, has_cj: bool },
+    Map { walking: bool, has_cj: bool, car: CarUi },
+}
+
+/// Relación del jugador con el coche: lejos, a menos de unos pasos (se puede entrar) o conduciéndolo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarUi {
+    None,
+    Near,
+    Driving,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,13 +84,20 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
             v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));
             v.push(it(Button::Capture, rect(col_x, 1.5 * u, 3.4 * u, 1.0 * u), "CAPTURA"));
         }
-        UiMode::Map { walking, has_cj } => {
+        UiMode::Map { walking, has_cj, car } => {
             v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));
             v.push(it(Button::Capture, rect(col_x, 1.5 * u, 3.4 * u, 1.0 * u), "CAPTURA"));
             v.push(it(Button::Mode, rect(col_x, 2.7 * u, 3.4 * u, 1.0 * u), if walking { "VOLAR" } else { "CAMINAR" }));
             let ([sx, sy], sr) = stick_geometry(w, h);
             v.push(it(Button::Stick, Shape::Circle { cx: sx, cy: sy, r: sr }, ""));
-            if walking {
+            if walking && car == CarUi::Driving {
+                v.push(it(Button::Accel, Shape::Circle { cx: w - 2.0 * u, cy: h - 2.0 * u, r: 1.3 * u }, "ACELERAR"));
+                v.push(it(Button::Brake, Shape::Circle { cx: w - 5.0 * u, cy: h - 1.5 * u, r: 1.0 * u }, "FRENO"));
+                v.push(it(Button::Enter, rect(col_x, 3.9 * u, 3.4 * u, 1.0 * u), "SALIR"));
+            } else if walking {
+                if car == CarUi::Near {
+                    v.push(it(Button::Enter, rect(col_x, 3.9 * u, 3.4 * u, 1.0 * u), "ENTRAR"));
+                }
                 v.push(it(Button::Jump, Shape::Circle { cx: w - 2.0 * u, cy: h - 2.0 * u, r: 1.3 * u }, "SALTAR"));
                 v.push(it(Button::Run, Shape::Circle { cx: w - 5.0 * u, cy: h - 1.5 * u, r: 1.0 * u }, "CORRER"));
                 if has_cj {
@@ -210,8 +228,9 @@ pub fn render(w: f32, h: f32, out_w: usize, out_h: usize, state: &UiState) -> Ve
         let (fill, border) = match item.button {
             Button::Gameplay => ([30, 140, 60], [190, 255, 200]),
             Button::Capture => ([40, 90, 170], [190, 215, 255]),
-            Button::Jump => ([200, 120, 30], [255, 225, 180]),
-            Button::Run => ([170, 60, 60], [255, 200, 200]),
+            Button::Jump | Button::Accel => ([200, 120, 30], [255, 225, 180]),
+            Button::Enter => ([30, 140, 60], [190, 255, 200]),
+            Button::Run | Button::Brake => ([170, 60, 60], [255, 200, 200]),
             _ => ([40, 40, 48], [220, 220, 230]),
         };
         let a = if down { 230 } else { 120 };
@@ -253,7 +272,9 @@ mod tests {
 
     const W: f32 = 2300.0;
     const H: f32 = 1080.0;
-    const WALK: UiMode = UiMode::Map { walking: true, has_cj: true };
+    const WALK: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::None };
+    const DRIVE: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Driving };
+    const NEAR: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Near };
 
     #[test]
     fn jump_and_run_buttons_are_hit_at_bottom_right() {
@@ -272,10 +293,20 @@ mod tests {
 
     #[test]
     fn walking_only_buttons_hidden_when_flying() {
-        let fly = UiMode::Map { walking: false, has_cj: true };
+        let fly = UiMode::Map { walking: false, has_cj: true, car: CarUi::None };
         let u = unit(W, H);
         assert_eq!(hit(W, H, fly, W - 2.0 * u, H - 2.0 * u), None);
         assert!(layout(W, H, fly).iter().all(|i| i.button != Button::Jump && i.button != Button::AnimNext));
+    }
+
+    #[test]
+    fn driving_and_enter_buttons_appear_in_their_modes() {
+        let u = unit(W, H);
+        assert_eq!(hit(W, H, DRIVE, W - 2.0 * u, H - 2.0 * u), Some(Button::Accel));
+        assert_eq!(hit(W, H, DRIVE, W - 5.0 * u, H - 1.5 * u), Some(Button::Brake));
+        assert!(layout(W, H, DRIVE).iter().any(|i| i.button == Button::Enter && i.label == "SALIR"));
+        assert!(layout(W, H, NEAR).iter().any(|i| i.button == Button::Enter && i.label == "ENTRAR"));
+        assert!(layout(W, H, WALK).iter().all(|i| i.button != Button::Enter));
     }
 
     #[test]
@@ -294,7 +325,7 @@ mod tests {
 
     #[test]
     fn all_buttons_fit_inside_the_screen_and_do_not_overlap() {
-        for mode in [UiMode::Report, UiMode::Model, WALK] {
+        for mode in [UiMode::Report, UiMode::Model, WALK, DRIVE, NEAR] {
             let items = layout(W, H, mode);
             let boxes: Vec<(f32, f32, f32, f32)> = items
                 .iter()

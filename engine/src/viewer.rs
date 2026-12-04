@@ -157,20 +157,7 @@ pub fn lod_free_name(name: &str) -> Option<String> {
 pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, String> {
     let parts = visible_atomics(d);
     if parts.len() > 1 {
-        let worlds = frame_worlds(d);
-        let mut built = Vec::new();
-        for (gi, fi) in parts {
-            let tmp = Dff { atomics: vec![crate::dff::Atomic { frame: 0, geometry: 0 }], geometries: vec![d.geometries[gi].clone()], ..Default::default() };
-            let Ok(mut m) = build_single(name, &tmp, 0, txds) else { continue };
-            if let Some(w) = worlds.get(fi).filter(|w| !is_identity(w)) {
-                for v in m.vertices.iter_mut() {
-                    let p = math::transform(w, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
-                    v.pos = [p[0], p[1], p[2]];
-                }
-            }
-            built.push(m);
-        }
-        return merge_models(built).ok_or_else(|| "ninguna parte del modelo se pudo construir".to_string());
+        return build_parts(name, d, &parts, txds);
     }
     // Una sola parte visible: esa geometría; si no hay ninguna, la de más triángulos entre las usadas.
     let used: Vec<usize> = d.atomics.iter().map(|a| a.geometry as usize).filter(|&g| g < d.geometries.len()).collect();
@@ -180,6 +167,91 @@ pub fn build_model(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<ShowModel, Str
         None => pool.iter().copied().max_by_key(|&i| d.geometries[i].triangles.len()).ok_or("el modelo no tiene geometrias")?,
     };
     build_single(name, d, gi, txds)
+}
+
+/// Une las partes (geometría, frame) dadas, cada una en la posición de su frame.
+fn build_parts(name: &str, d: &Dff, parts: &[(usize, usize)], txds: &[&[u8]]) -> Result<ShowModel, String> {
+    let worlds = frame_worlds(d);
+    let mut built = Vec::new();
+    for &(gi, fi) in parts {
+        let tmp = Dff { atomics: vec![crate::dff::Atomic { frame: 0, geometry: 0 }], geometries: vec![d.geometries[gi].clone()], ..Default::default() };
+        let Ok(mut m) = build_single(name, &tmp, 0, txds) else { continue };
+        if let Some(w) = worlds.get(fi).filter(|w| !is_identity(w)) {
+            for v in m.vertices.iter_mut() {
+                let p = math::transform(w, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
+                v.pos = [p[0], p[1], p[2]];
+            }
+        }
+        built.push(m);
+    }
+    merge_models(built).ok_or_else(|| "ninguna parte del modelo se pudo construir".to_string())
+}
+
+/// Un coche listo para dibujar: carrocería (sin ruedas), una rueda centrada en el origen y sus medidas.
+pub struct VehicleModel {
+    pub body: ShowModel,
+    pub wheel: ShowModel,
+    pub spec: crate::vehicle::VehicleSpec,
+}
+
+/// Colores de "pintura" que los coches traen como marcadores (el juego los sustituye por `carcols.dat`).
+fn paint_color(c: [u8; 4]) -> Option<[u8; 4]> {
+    match (c[0], c[1], c[2]) {
+        (60, 255, 0) => Some([150, 28, 32, 255]),
+        (255, 0, 175) => Some([225, 225, 225, 255]),
+        (0, 255, 255) => Some([40, 40, 44, 255]),
+        (255, 0, 255) => Some([200, 160, 40, 255]),
+        _ => None,
+    }
+}
+
+pub fn build_vehicle(name: &str, d: &Dff, txds: &[&[u8]]) -> Result<VehicleModel, String> {
+    let worlds = frame_worlds(d);
+    let fname = |f: usize| d.frame_nodes.get(f).map(|n| n.name.to_ascii_lowercase()).unwrap_or_default();
+    let atomics = visible_atomics(d);
+    let (wheel_parts, body_parts): (Vec<_>, Vec<_>) = atomics.into_iter().partition(|&(_, f)| fname(f).starts_with("wheel"));
+    if body_parts.is_empty() {
+        return Err("el coche no tiene carroceria".into());
+    }
+    let mut body = build_parts(name, d, &body_parts, txds)?;
+    for b in body.batches.iter_mut() {
+        if let Some(c) = paint_color(b.color) {
+            b.color = c;
+        }
+    }
+    let mut wheel = build_parts(name, d, &wheel_parts[..wheel_parts.len().min(1)], txds).map_err(|e| format!("rueda: {e}"))?;
+    let (center, _) = bounds_of(&wheel.vertices);
+    for v in wheel.vertices.iter_mut() {
+        v.pos = [v.pos[0] - center[0], v.pos[1] - center[1], v.pos[2] - center[2]];
+    }
+    wheel.center = [0.0; 3];
+    // Radio de la rueda: mitad de su altura.
+    let (zmin, zmax) = wheel.vertices.iter().fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v.pos[2]), a.1.max(v.pos[2])));
+    let wheel_radius = ((zmax - zmin) * 0.5).clamp(0.2, 0.8);
+
+    let dummy = |n: &str| -> Option<[f32; 3]> {
+        let i = d.frame_nodes.iter().position(|f| f.name.eq_ignore_ascii_case(n))?;
+        let m = worlds.get(i)?;
+        Some([m[3][0], m[3][1], m[3][2]])
+    };
+    let wheels = [dummy("wheel_lf_dummy"), dummy("wheel_rf_dummy"), dummy("wheel_lb_dummy"), dummy("wheel_rb_dummy")];
+    let [Some(a), Some(b), Some(c), Some(e)] = wheels else { return Err("el coche no tiene las cuatro ruedas (dummies)".into()) };
+
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for v in &body.vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    let spec = crate::vehicle::VehicleSpec {
+        wheels: [a, b, c, e],
+        wheel_radius,
+        half_len: (hi[1] - lo[1]) * 0.5,
+        half_wid: (hi[0] - lo[0]) * 0.5,
+        height: hi[2] - lo[2].min(0.0),
+    };
+    Ok(VehicleModel { body, wheel, spec })
 }
 
 fn build_single(name: &str, d: &Dff, gi: usize, txds: &[&[u8]]) -> Result<ShowModel, String> {

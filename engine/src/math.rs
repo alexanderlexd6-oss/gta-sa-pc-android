@@ -66,6 +66,15 @@ pub fn rotation_z(angle: f32) -> Mat4 {
     m
 }
 
+/// Giro de `angle` radianes alrededor del eje X (eje de las ruedas de un coche).
+pub fn rotation_x(angle: f32) -> Mat4 {
+    let (s, c) = angle.sin_cos();
+    let mut m = IDENTITY;
+    m[1] = [0.0, c, s, 0.0];
+    m[2] = [0.0, -s, c, 0.0];
+    m
+}
+
 /// Matriz de rotación de un cuaternión (x, y, z, w) ya normalizado.
 pub fn from_quat(q: [f32; 4]) -> Mat4 {
     let [x, y, z, w] = q;

@@ -13,7 +13,8 @@ use crate::character::{self, Character};
 use crate::physics::{CollisionWorld, Placed, Player};
 use crate::{assets, game, viewer};
 use crate::screen::{self, ScreenInput};
-use crate::touchui::{self, Button, UiMode, UiState};
+use crate::touchui::{self, Button, CarUi, UiMode, UiState};
+use crate::vehicle::{self, LoadedVehicle, VehicleSim};
 use gpu::{Gpu, ViewMode};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -61,6 +62,12 @@ struct App {
     cj_time: f32,
     cj_yaw: f32,
     cj_offset: f32,
+    /// Coche cargado de los archivos del juego, su simulación y si el jugador lo conduce.
+    veh_rx: Option<mpsc::Receiver<Result<LoadedVehicle, String>>>,
+    veh: Option<LoadedVehicle>,
+    veh_sim: Option<VehicleSim>,
+    driving: bool,
+    enter_pending: bool,
     /// Animación elegida a mano para probarla (`None` = automática según lo que hace el personaje).
     test_anim: Option<usize>,
     /// Milisegundos medios (suavizados) que cuestan la física y el personaje por fotograma.
@@ -157,11 +164,16 @@ impl App {
         self.jump_pending = false;
         self.load_stats.clear();
         self.char_rx = None;
+        self.veh_rx = None;
+        self.veh = None;
+        self.veh_sim = None;
+        self.driving = false;
         self.cj = None;
         self.cj_anim = None;
         self.test_anim = None;
         if let Some(g) = self.gpu.as_mut() {
             g.update_character(&[], None);
+            g.update_vehicle(None);
         }
         self.extra.clear();
         let mut shown = lines.clone();
@@ -191,6 +203,17 @@ impl App {
                 let _ = ctx.send(res);
             });
             self.char_rx = Some(crx);
+            let (vtx, vrx) = mpsc::channel();
+            let vdir = r.dir.clone();
+            std::thread::spawn(move || {
+                let res = vehicle::load_vehicle(&vdir);
+                match &res {
+                    Ok(v) => logfile::line(&v.report.join(" | ")),
+                    Err(e) => logfile::line(&format!("COCHE: {e}")),
+                }
+                let _ = vtx.send(res);
+            });
+            self.veh_rx = Some(vrx);
             let dir = r.dir.clone();
             std::thread::spawn(move || {
                 let lines = assets::full_report(&dir, 300);
@@ -301,11 +324,14 @@ impl App {
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
         self.fps_frames += 1;
+        self.spawn_car_if_needed();
+        let car_ui = self.car_ui();
         let mut char_update: Option<(f32, Option<f32>)> = None;
         let anim_caption = self.anim_caption();
         let body_caption = self.body_caption();
         let (sw, sh) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
         let mut stick_knob: Option<(i8, i8)> = None;
+        let vehicle_mats = self.vehicle_matrices();
         let Some(g) = self.gpu.as_mut() else { return };
         if g.mode == ViewMode::Map {
             let (mut fwd, mut side) = (0.0f32, 0.0f32);
@@ -323,7 +349,55 @@ impl App {
             }
             stick_knob = knob;
             let run_held = self.held.values().any(|b| *b == Button::Run);
-            if let Some(p) = self.player.as_mut() {
+            let accel_held = self.held.values().any(|b| *b == Button::Accel);
+            let brake_held = self.held.values().any(|b| *b == Button::Brake);
+            // Entrar o salir del coche.
+            if std::mem::take(&mut self.enter_pending) {
+                match (self.driving, self.veh_sim.as_ref(), self.player.as_mut()) {
+                    (true, Some(sim), Some(p)) => {
+                        let right = sim.to_world([2.4, 0.0, 0.0]);
+                        p.pos = [right[0], right[1], sim.pos[2] + 0.6];
+                        p.vz = 0.0;
+                        self.driving = false;
+                    }
+                    (false, Some(_), Some(_)) if car_ui == CarUi::Near => self.driving = true,
+                    _ => {}
+                }
+            }
+            // El coche se simula siempre que exista (aunque nadie lo conduzca: frena solo y se queda quieto).
+            if let (Some(sim), Some(v)) = (self.veh_sim.as_mut(), self.veh.as_ref()) {
+                let input = if self.driving {
+                    let throttle = if accel_held { 1.0 } else if brake_held { -1.0 } else if fwd.abs() > 0.15 { fwd } else { 0.0 };
+                    vehicle::Input { throttle, steer: side, handbrake: false }
+                } else {
+                    vehicle::Input { throttle: 0.0, steer: 0.0, handbrake: true }
+                };
+                sim.step(&self.physics, &v.handling, &v.model.spec, input, dt);
+                if sim.pos[2] < -3.0 {
+                    // Se cayó fuera del mapa: vuelve a aparecer en el aire sobre su sitio.
+                    sim.pos[2] = 30.0;
+                    sim.vz = 0.0;
+                    sim.speed = 0.0;
+                }
+            }
+            if self.driving {
+                if let (Some(sim), Some(p)) = (self.veh_sim.as_ref(), self.player.as_mut()) {
+                    p.pos = sim.pos;
+                    p.vz = 0.0;
+                    // Cámara de persecución: detrás del coche, girando suavemente con él.
+                    let f = sim.forward();
+                    let want = f[1].atan2(f[0]);
+                    let mut d = want - g.camera.yaw;
+                    while d > std::f32::consts::PI { d -= 2.0 * std::f32::consts::PI; }
+                    while d < -std::f32::consts::PI { d += 2.0 * std::f32::consts::PI; }
+                    g.camera.yaw += d * (3.0 * dt).min(1.0);
+                    let (sy, cy) = g.camera.yaw.sin_cos();
+                    let (sp, cp) = g.camera.pitch.sin_cos();
+                    let target = [sim.pos[0], sim.pos[1], sim.pos[2] + 1.4];
+                    g.camera.pos = [target[0] - cp * cy * 7.5, target[1] - cp * sy * 7.5, target[2] - sp * 7.5];
+                    g.update_character(&[], None);
+                }
+            } else if let Some(p) = self.player.as_mut() {
                 let (sy, cy) = g.camera.yaw.sin_cos();
                 let mag = (fwd * fwd + side * side).sqrt().min(1.0);
                 // Poco stick = caminar, mucho = correr.
@@ -381,6 +455,9 @@ impl App {
                     "STICK = MOVER  ARRASTRAR A LA DERECHA = MIRAR  BOTONES A LA DERECHA".to_string(),
                 ];
                 let mut caption = caption;
+                if let Some(sim) = &self.veh_sim {
+                    caption.push(format!("COCHE {} {:.0} KM/H", if self.driving { "CONDUCIENDO" } else { "APARCADO" }, sim.speed.abs() * 3.6));
+                }
                 if !under.is_empty() {
                     caption.push(under);
                 }
@@ -412,7 +489,7 @@ impl App {
         let ui_mode = match g.mode {
             ViewMode::Report => UiMode::Report,
             ViewMode::Model => UiMode::Model,
-            ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some() },
+            ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some(), car: car_ui },
         };
         let mut pressed: Vec<Button> = self.held.values().copied().collect();
         pressed.sort_by_key(|b| *b as u8);
@@ -420,6 +497,8 @@ impl App {
         if stick_knob.is_some() {
             pressed.push(Button::Stick);
         }
+        let mats = if g.mode == ViewMode::Map { vehicle_mats } else { None };
+        g.update_vehicle(mats);
         g.set_ui(UiState { mode: ui_mode, pressed, knob: stick_knob, toast: self.toast.as_ref().map(|(t, _)| t.clone()) });
         let t1 = Instant::now();
         match char_update {
@@ -469,7 +548,79 @@ impl App {
             }
         }
         self.poll_character();
+        self.poll_vehicle();
         self.poll_map();
+    }
+
+    /// Relación del jugador con el coche para elegir los botones.
+    fn car_ui(&self) -> CarUi {
+        let (Some(sim), Some(p)) = (self.veh_sim.as_ref(), self.player.as_ref()) else { return CarUi::None };
+        if self.driving {
+            CarUi::Driving
+        } else if (sim.pos[0] - p.pos[0]).hypot(sim.pos[1] - p.pos[1]) < 4.5 {
+            CarUi::Near
+        } else {
+            CarUi::None
+        }
+    }
+
+    /// Cuando hay coche cargado y jugador a pie, el coche aparece unos pasos por delante del jugador.
+    fn spawn_car_if_needed(&mut self) {
+        if self.veh.is_none() || self.veh_sim.is_some() {
+            return;
+        }
+        let (Some(p), Some(g)) = (self.player.as_ref(), self.gpu.as_ref()) else { return };
+        let yaw = g.camera.yaw;
+        let pos = [p.pos[0] + yaw.cos() * 6.0, p.pos[1] + yaw.sin() * 6.0, p.pos[2] + 1.5];
+        self.veh_sim = Some(VehicleSim::new(pos, yaw - std::f32::consts::FRAC_PI_2));
+        logfile::line(&format!("Coche colocado en {:.0} {:.0} {:.0}", pos[0], pos[1], pos[2]));
+    }
+
+    /// Recoge el coche cuando el hilo de carga termina y lo sube a la GPU.
+    fn poll_vehicle(&mut self) {
+        let Some(rx) = &self.veh_rx else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        self.veh_rx = None;
+        self.extra.push(String::new());
+        match res {
+            Ok(v) => {
+                self.extra.extend(v.report.iter().cloned());
+                let up = self.gpu.as_mut().map(|g| g.set_vehicle(&v.model.body, &v.model.wheel));
+                match up {
+                    Some(Ok(())) => {
+                        self.extra.push("COCHE LISTO: EN EL MAPA PASA A PIE (CAMINAR), ACERCATE Y PULSA ENTRAR".into());
+                        self.veh = Some(v);
+                    }
+                    Some(Err(e)) => self.extra.push(format!("COCHE NO SE PUDO SUBIR A LA GPU: {e}")),
+                    None => {}
+                }
+            }
+            Err(e) => self.extra.push(format!("COCHE: NO SE PUDO CARGAR ({e})")),
+        }
+        self.show_extra();
+    }
+
+    /// Matrices del coche y las cuatro ruedas para dibujarlas este fotograma.
+    fn vehicle_matrices(&self) -> Option<[crate::math::Mat4; 5]> {
+        use crate::math;
+        let (sim, v) = (self.veh_sim.as_ref()?, self.veh.as_ref()?);
+        let body = sim.body_matrix();
+        let mut out = [body; 5];
+        for i in 0..4 {
+            let w = v.model.spec.wheels[i];
+            let left = i % 2 == 0;
+            let mut local = math::translation(w[0], w[1], w[2]);
+            if i < 2 {
+                local = math::mul(&local, &math::rotation_z(-sim.steer_angle));
+            }
+            if left {
+                local = math::mul(&local, &math::rotation_z(std::f32::consts::PI));
+            }
+            let roll = if left { sim.wheel_spin } else { -sim.wheel_spin };
+            local = math::mul(&local, &math::rotation_x(roll));
+            out[i + 1] = math::mul(&body, &local);
+        }
+        Some(out)
     }
 
     /// Recoge a CJ cuando el hilo de carga termina y lo sube a la GPU.
@@ -630,6 +781,7 @@ impl ApplicationHandler for App {
             WindowEvent::Touch(t) => {
                 let (w, h) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
                 let (x, y) = (t.location.x as f32, t.location.y as f32);
+                let car_ui_now = self.car_ui();
                 let mut forward_anim: Option<bool> = None;
                 let mut cycle_body = false;
                 match t.phase {
@@ -638,7 +790,7 @@ impl ApplicationHandler for App {
                             let ui_mode = match g.mode {
                                 ViewMode::Report => UiMode::Report,
                                 ViewMode::Model => UiMode::Model,
-                                ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some() },
+                                ViewMode::Map => UiMode::Map { walking: self.player.is_some(), has_cj: self.cj.is_some(), car: car_ui_now },
                             };
                             match touchui::hit(w, h, ui_mode, x, y) {
                                 Some(Button::Stick) => {
@@ -650,6 +802,16 @@ impl ApplicationHandler for App {
                                 }
                                 Some(Button::Run) => {
                                     self.held.insert(t.id, Button::Run);
+                                }
+                                Some(Button::Accel) => {
+                                    self.held.insert(t.id, Button::Accel);
+                                }
+                                Some(Button::Brake) => {
+                                    self.held.insert(t.id, Button::Brake);
+                                }
+                                Some(Button::Enter) => {
+                                    self.enter_pending = true;
+                                    self.held.insert(t.id, Button::Enter);
                                 }
                                 Some(Button::AnimPrev) => {
                                     forward_anim = Some(false);
@@ -674,6 +836,7 @@ impl ApplicationHandler for App {
                                     self.touches.clear();
                                 }
                                 Some(Button::Mode) => {
+                                    self.driving = false;
                                     if self.player.take().is_none() {
                                         self.player = Some(Player::new([g.camera.pos[0], g.camera.pos[1], g.camera.pos[2] - EYE_HEIGHT]));
                                     }
@@ -766,7 +929,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }
