@@ -23,6 +23,9 @@ use std::time::Duration;
 
 pub type Cell = (i32, i32);
 
+/// La pone el botón CAPTURA: el hilo de carga escribe entonces `diag_mapa.txt` con lo que hay alrededor de la cámara.
+pub static DIAG_REQUEST: AtomicBool = AtomicBool::new(false);
+
 /// Lado de cada celda del mapa (metros).
 pub const CELL_SIZE: f32 = 100.0;
 /// Se cargan las celdas a menos de esta distancia de la cámara...
@@ -420,6 +423,57 @@ impl Streamer {
         worked
     }
 
+    /// Texto de diagnóstico: todas las instancias del IPL a menos de 400 m de la cámara y qué pasa con cada una.
+    pub fn diag(&self, cam: [f32; 2]) -> String {
+        let loaded = self.res.loaded_cells();
+        let mut rows: Vec<(f32, String)> = Vec::new();
+        let (mut n_missing_cell, mut n_failed, mut n_nomodel, mut n_hour) = (0, 0, 0, 0);
+        for (lod, source) in [(false, &self.cells), (true, &self.lod_cells)] {
+            for (cell, list) in source {
+                let key = if lod { lod_key(*cell) } else { *cell };
+                let cell_loaded = loaded.contains(&key);
+                for i in list {
+                    let dist = ((i.pos[0] - cam[0]).powi(2) + (i.pos[1] - cam[1]).powi(2)).sqrt();
+                    if dist > 400.0 {
+                        continue;
+                    }
+                    let def = self.defs.get(&i.id);
+                    let name = def.map(|d| d.model.as_str()).unwrap_or("?");
+                    let draw = def.map(|d| d.draw_dist).unwrap_or(0.0);
+                    let hour_hidden = def.and_then(|d| d.hours).is_some_and(|h| !world::hour_visible(h, GAME_HOUR));
+                    let failed = self.failed.contains(&i.id);
+                    let has_dff = self.dffs.contains_key(&name.to_ascii_lowercase());
+                    let state = if failed {
+                        n_failed += 1;
+                        "FALLO"
+                    } else if hour_hidden {
+                        n_hour += 1;
+                        "HORARIO"
+                    } else if !cell_loaded {
+                        n_missing_cell += 1;
+                        "CELDA-SIN-CARGAR"
+                    } else if !has_dff {
+                        n_nomodel += 1;
+                        "SIN-DFF"
+                    } else {
+                        "ok"
+                    };
+                    rows.push((dist, format!("{} {} id={} dist={:.0} dibujo={:.0} z={:.1} {}", if lod { "LOD" } else { "DET" }, name, i.id, dist, draw, i.pos[2], state)));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out = format!(
+            "DIAGNOSTICO DEL MAPA: camara {:.0} {:.0}; instancias a menos de 400 m: {}; fallo {} horario {} celda sin cargar {} sin dff {}\nceldas cargadas: {}\n",
+            cam[0], cam[1], rows.len(), n_failed, n_hour, n_missing_cell, n_nomodel, loaded.len()
+        );
+        for (_, l) in rows.iter().take(3000) {
+            out.push_str(l);
+            out.push('\n');
+        }
+        out
+    }
+
     fn txd_bytes(&mut self, key: &str) -> Option<Vec<u8>> {
         if self.txd_cache.len() > 24 {
             self.txd_cache.clear();
@@ -652,6 +706,10 @@ pub fn run(game_dir: &Path, cam: Arc<Mutex<[f32; 2]>>, tx: mpsc::Sender<StreamMs
     while !stop.load(Ordering::Relaxed) {
         let pos = cam.lock().map(|g| *g).unwrap_or([0.0, 0.0]);
         out.clear();
+        if DIAG_REQUEST.swap(false, Ordering::Relaxed) {
+            let _ = std::fs::create_dir_all("/storage/emulated/0/GTASA-engine-logs");
+            let _ = std::fs::write("/storage/emulated/0/GTASA-engine-logs/diag_mapa.txt", s.diag(pos));
+        }
         let worked = s.step(pos, &mut out);
         for m in out.drain(..) {
             if tx.send(m).is_err() {

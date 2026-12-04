@@ -839,6 +839,7 @@ impl ApplicationHandler for App {
                                 }
                                 Some(Button::Capture) => {
                                     g.request_capture();
+                                    crate::streaming::DIAG_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
                                     self.held.insert(t.id, Button::Capture);
                                 }
                                 Some(Button::Gameplay) => {
