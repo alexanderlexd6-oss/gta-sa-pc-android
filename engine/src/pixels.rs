@@ -121,9 +121,35 @@ pub fn has_soft_alpha(rgba: &[u8]) -> bool {
     total > 0 && non_opaque * 20 >= total && soft * 100 > non_opaque * 85
 }
 
+/// Calcomanía oscura de suelo (manchas, aceite, marcas de ruedas): transparencia suave y color casi negro.
+/// Se dibuja mezclada con el suelo; recortada se vería como manchas negras opacas.
+pub fn is_dark_decal(rgba: &[u8]) -> bool {
+    if !has_soft_alpha(rgba) {
+        return false;
+    }
+    let (mut sum, mut n) = (0u64, 0u64);
+    for p in rgba.chunks_exact(4) {
+        if p[3] > 25 {
+            sum += (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3;
+            n += 1;
+        }
+    }
+    n > 0 && sum / n < 60
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dark_soft_textures_are_decals_and_bright_or_opaque_ones_are_not() {
+        let dark_soft: Vec<u8> = (0..100).flat_map(|_| [10u8, 10, 10, 120]).collect();
+        let bright_soft: Vec<u8> = (0..100).flat_map(|_| [220u8, 220, 220, 120]).collect();
+        let opaque: Vec<u8> = (0..100).flat_map(|_| [10u8, 10, 10, 255]).collect();
+        assert!(is_dark_decal(&dark_soft));
+        assert!(!is_dark_decal(&bright_soft));
+        assert!(!is_dark_decal(&opaque));
+    }
 
     #[test]
     fn rgb565_extremes() {

@@ -40,6 +40,12 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
     return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), 1.0);
 }
+@fragment fn fs_decal(in: VOut) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
+    if (c.a < 0.02) { discard; }
+    let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
+    return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), c.a);
+}
 struct SkyOut { @builtin(position) p: vec4<f32>, @location(0) ndc_y: f32 };
 @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -82,6 +88,8 @@ struct DrawBatch {
     first: u32,
     count: u32,
     bind_group: wgpu::BindGroup,
+    /// Calcomanía de suelo: se dibuja aparte, mezclada con lo que hay debajo.
+    decal: bool,
 }
 
 struct GpuMesh {
@@ -242,6 +250,7 @@ pub struct Gpu {
     overlay: Option<Overlay>,
     // Visor 3D
     mesh_pipeline: wgpu::RenderPipeline,
+    decal_pipeline: wgpu::RenderPipeline,
     /// Mar dibujado al fondo (sin profundidad): nunca tapa el terreno que esté por debajo del nivel del agua.
     sea_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
@@ -462,6 +471,37 @@ impl Gpu {
             multiview: None,
             cache: None,
         });
+        let decal_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("decal-pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &mesh_shader,
+                entry_point: "vs_mesh",
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &MESH_ATTRS,
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &mesh_shader,
+                entry_point: "fs_decal",
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: config.format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: -100, slope_scale: -1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         let sea_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sea-pipeline"),
             layout: Some(&mesh_layout),
@@ -548,6 +588,7 @@ impl Gpu {
             mesh_error,
             sky_pipeline,
             mesh_pipeline,
+            decal_pipeline,
             sea_pipeline,
             material_layout,
             mesh_sampler,
@@ -738,7 +779,7 @@ impl Gpu {
                 ],
             });
             buffers.push(ubuf);
-            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
+            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group, decal: false });
         }
         GpuMesh { vertices, indices, batches, center: m.center, radius: m.radius, _textures: textures, _buffers: buffers }
     }
@@ -939,7 +980,7 @@ impl Gpu {
             StreamMsg::AddImages(list) => {
                 for (id, im) in list {
                     let (t, v) = create_rgba_texture(&self.device, &self.queue, im.width, im.height, &im.rgba);
-                    if crate::pixels::has_soft_alpha(&im.rgba) {
+                    if crate::pixels::is_dark_decal(&im.rgba) {
                         world.soft.insert(id);
                     }
                     world.images.insert(id, (t, v, im.rgba.len()));
@@ -1037,7 +1078,7 @@ impl Gpu {
         GpuMapModel {
             vertices,
             indices,
-            batches: vec![DrawBatch { first: 0, count: idx.len() as u32, bind_group }],
+            batches: vec![DrawBatch { first: 0, count: idx.len() as u32, bind_group, decal: false }],
             bound_center: [0.0; 3],
             bound_radius: radius,
             _buffers: vec![ubuf],
@@ -1082,7 +1123,7 @@ impl Gpu {
                 ],
             });
             buffers.push(ubuf);
-            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group });
+            batches.push(DrawBatch { first: b.first_index, count: b.index_count, bind_group, decal: soft });
         }
         GpuMapModel { vertices, indices, batches, bound_center: m.bound_center, bound_radius: m.bound_radius, _buffers: buffers }
     }
@@ -1264,7 +1305,27 @@ impl Gpu {
                         current = id;
                     }
                     pass.set_bind_group(0, &world.bind_group, &[(j as u64 * INSTANCE_STRIDE) as u32]);
-                    for b in &model.batches {
+                    for b in model.batches.iter().filter(|b| !b.decal) {
+                        pass.set_bind_group(1, &b.bind_group, &[]);
+                        pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
+                    }
+                }
+                // Calcomanías de suelo (manchas oscuras): mezcladas con el suelo, después de todo lo opaco.
+                pass.set_pipeline(&self.decal_pipeline);
+                current = i32::MIN;
+                for (j, &k) in self.visible.iter().enumerate() {
+                    let id = world.flat[k].model;
+                    let Some(model) = world.models.get(&id) else { continue };
+                    if !model.batches.iter().any(|b| b.decal) {
+                        continue;
+                    }
+                    if id != current {
+                        pass.set_vertex_buffer(0, model.vertices.slice(..));
+                        pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        current = id;
+                    }
+                    pass.set_bind_group(0, &world.bind_group, &[(j as u64 * INSTANCE_STRIDE) as u32]);
+                    for b in model.batches.iter().filter(|b| b.decal) {
                         pass.set_bind_group(1, &b.bind_group, &[]);
                         pass.draw_indexed(b.first..b.first + b.count, 0, 0..1);
                     }
