@@ -532,7 +532,7 @@ impl Streamer {
                     } else {
                         "ok"
                     };
-                    if !lod && dist <= 220.0 && { let l = name.to_ascii_lowercase(); l.contains("road") || l.contains("skate") || l.contains("alpha") || l.contains("trans") || l.contains("fence") } {
+                    if !lod && dist <= 220.0 && { let l = name.to_ascii_lowercase(); l.contains("road") || l.contains("skate") || l.contains("alpha") || l.contains("trans") || l.contains("fence") || l.contains("bill") || l.contains("board") || l.contains("bd") } {
                         if let Some(d) = def {
                             road_defs.push((dist, d.clone(), i.pos));
                         }

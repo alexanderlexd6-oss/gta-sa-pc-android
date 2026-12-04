@@ -8,6 +8,7 @@ pub enum Button {
     Stick,
     Jump,
     Run,
+    Punch,
     AnimPrev,
     AnimNext,
     Body,
@@ -101,6 +102,7 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
                 v.push(it(Button::Jump, Shape::Circle { cx: w - 2.0 * u, cy: h - 2.0 * u, r: 1.3 * u }, "SALTAR"));
                 v.push(it(Button::Run, Shape::Circle { cx: w - 5.0 * u, cy: h - 1.5 * u, r: 1.0 * u }, "CORRER"));
                 if has_cj {
+                    v.push(it(Button::Punch, Shape::Circle { cx: w - 5.0 * u, cy: h - 3.9 * u, r: 0.9 * u }, "GOLPE"));
                     v.push(it(Button::Body, rect(w * 0.5 - 1.5 * u, 0.3 * u, 3.0 * u, 0.9 * u), "CUERPO"));
                     v.push(it(Button::AnimPrev, rect(w * 0.5 - 3.3 * u, h - 1.5 * u, 3.0 * u, 1.1 * u), "< ANIM"));
                     v.push(it(Button::AnimNext, rect(w * 0.5 + 0.3 * u, h - 1.5 * u, 3.0 * u, 1.1 * u), "ANIM >"));
@@ -230,7 +232,7 @@ pub fn render(w: f32, h: f32, out_w: usize, out_h: usize, state: &UiState) -> Ve
             Button::Capture => ([40, 90, 170], [190, 215, 255]),
             Button::Jump | Button::Accel => ([200, 120, 30], [255, 225, 180]),
             Button::Enter => ([30, 140, 60], [190, 255, 200]),
-            Button::Run | Button::Brake => ([170, 60, 60], [255, 200, 200]),
+            Button::Run | Button::Brake | Button::Punch => ([170, 60, 60], [255, 200, 200]),
             _ => ([40, 40, 48], [220, 220, 230]),
         };
         let a = if down { 230 } else { 120 };

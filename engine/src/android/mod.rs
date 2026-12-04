@@ -52,6 +52,16 @@ struct App {
     physics: CollisionWorld,
     player: Option<Player>,
     jump_pending: bool,
+    /// Estado de las animaciones de caída, aterrizaje y golpe de CJ.
+    punch_pending: bool,
+    punch_timer: f32,
+    punch_count: u32,
+    punch_anim: Option<usize>,
+    land_timer: f32,
+    land_hard: bool,
+    was_air: bool,
+    fall_speed_max: f32,
+    fall_air_time: f32,
     /// Último resumen de modelos que no se pudieron cargar.
     load_stats: String,
     /// CJ cargado en segundo plano, su canal, y el estado de su animación.
@@ -191,6 +201,15 @@ impl App {
             }
             if let Some(g) = self.gpu.as_mut() {
                 g.camera = crate::camera::Camera::new([MAP_CENTER[0] - 30.0, MAP_CENTER[1], 60.0], 0.0, -0.2);
+            }
+            // Sonda de audio: archivos de `audio/` (para aprender el formato de los bancos de sonido de CJ).
+            for (rel, label) in [("audio/SFX", "SFX"), ("audio/CONFIG", "CONFIG")] {
+                if let Some(p) = crate::game::find_ci(&r.dir, rel) {
+                    let txt = crate::audio::probe_dir(&p, label);
+                    let _ = std::fs::write(format!("/storage/emulated/0/GTASA-engine-logs/audio_{}.txt", label.to_ascii_lowercase()), &txt);
+                } else {
+                    logfile::line(&format!("AUDIO: no se encontro {rel}"));
+                }
             }
             // Agua real del juego (`data/water.dat`): ríos, estanques y mar a su altura.
             if let Some(g) = self.gpu.as_mut() {
@@ -669,16 +688,62 @@ impl App {
         if let Some(cl) = p.climb {
             self.cj_yaw = cl.dir[1].atan2(cl.dir[0]);
         }
+        let p = *p;
+        // Caída y aterrizaje: se mide la velocidad máxima de bajada en el aire y al tocar suelo se elige la animación.
+        let airborne = !p.on_ground && !p.no_ground && p.climb.is_none();
+        if airborne {
+            self.was_air = true;
+            self.fall_speed_max = self.fall_speed_max.max(-p.vz);
+            self.fall_air_time += dt;
+        } else {
+            if self.was_air && p.on_ground {
+                if self.fall_speed_max > 13.0 && self.fall_air_time > 0.55 {
+                    self.land_timer = 1.4;
+                    self.land_hard = true;
+                } else if self.fall_speed_max > 7.5 {
+                    self.land_timer = 0.55;
+                    self.land_hard = false;
+                }
+            }
+            self.was_air = false;
+            self.fall_speed_max = 0.0;
+            self.fall_air_time = 0.0;
+        }
+        self.land_timer = (self.land_timer - dt).max(0.0);
+        self.punch_timer = (self.punch_timer - dt).max(0.0);
+        if std::mem::take(&mut self.punch_pending) && self.punch_timer <= 0.0 && p.on_ground && p.climb.is_none() {
+            let names = [["FIGHTA_1", "FIGHTA_M"], ["FIGHTA_2", "FIGHTA_M"], ["FIGHTA_3", "FIGHTA_M"]];
+            let set = names[(self.punch_count % 3) as usize];
+            self.punch_count += 1;
+            self.punch_anim = set.iter().find_map(|n| c.find_anim(n));
+            if let Some(i) = self.punch_anim {
+                self.punch_timer = c.anim_duration(i).clamp(0.2, 1.5);
+                self.cj_time = 0.0;
+                self.cj_anim = None;
+            }
+        }
+        let (punching, landing, land_hard, falling) = (self.punch_timer > 0.0 && self.punch_anim.is_some(), self.land_timer > 0.0, self.land_hard, airborne && self.fall_air_time > 0.45 && p.vz < -6.0);
+        let punch_anim = self.punch_anim;
         let auto = || -> Option<usize> {
             let pick = |names: &[&str]| names.iter().find_map(|n| c.find_anim(n));
             if let Some(cl) = p.climb {
-                // Trepar: primero el salto contra el muro y luego el tirón para subir.
-                return if cl.t < cl.dur * 0.55 { pick(&["CLIMB_jump", "CLIMB_idle", "JUMP_launch"]) } else { pick(&["CLIMB_pull", "CLIMB_stand", "JUMP_glide"]) };
+                // Trepar: salto contra el muro, agarre y tirón para subir, y por último se pone de pie.
+                let k = cl.t / cl.dur.max(0.01);
+                return if k < 0.35 { pick(&["CLIMB_jump", "CLIMB_idle", "JUMP_launch"]) } else if k < 0.8 { pick(&["CLIMB_pull", "CLIMB_idle", "JUMP_glide"]) } else { pick(&["CLIMB_stand", "CLIMB_pull", "JUMP_glide"]) };
+            }
+            if punching {
+                return punch_anim;
+            }
+            if landing && p.on_ground {
+                return if land_hard { pick(&["FALL_collapse", "FALL_front", "FALL_land"]) } else { pick(&["FALL_land", "FALL_collapse"]) };
+            }
+            if falling {
+                return pick(&["FALL_fall", "FALL_skydive", "JUMP_glide"]);
             }
             if !p.on_ground && !p.no_ground {
                 if p.vz > 0.0 { pick(&["JUMP_launch", "JUMP_glide"]) } else { pick(&["JUMP_glide", "JUMP_launch"]) }
             } else if speed > 3.5 {
-                pick(&["run_player", "WALK_player"])
+                pick(&["run_player", "sprint_civi", "WALK_player"])
             } else if speed > 0.3 {
                 pick(&["WALK_player", "run_player"])
             } else {
@@ -696,7 +761,8 @@ impl App {
         // los pies se quedan a la altura que dicta la física (si no, la propia animación sumaría otra subida).
         let air = ((!p.on_ground && !p.no_ground) || p.climb.is_some()) && self.test_anim.is_none();
         let dur = chosen.map_or(0.0, |i| c.anim_duration(i));
-        let t = if air && dur > 0.02 { self.cj_time.min(dur - 0.01) } else { self.cj_time };
+        let one_shot = (air || punching || landing || falling) && self.test_anim.is_none();
+        let t = if one_shot && dur > 0.02 && !falling { self.cj_time.min(dur - 0.01) } else if falling && dur > 0.02 { self.cj_time % dur } else { self.cj_time };
         c.pose_vertices(chosen, t, &mut self.cj_verts);
         if air {
             let min_z = self.cj_verts.iter().map(|v| v[2]).fold(f32::MAX, f32::min);
@@ -814,6 +880,10 @@ impl ApplicationHandler for App {
                                 }
                                 Some(Button::Run) => {
                                     self.held.insert(t.id, Button::Run);
+                                }
+                                Some(Button::Punch) => {
+                                    self.punch_pending = true;
+                                    self.held.insert(t.id, Button::Punch);
                                 }
                                 Some(Button::Accel) => {
                                     self.held.insert(t.id, Button::Accel);
@@ -942,7 +1012,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, punch_pending: false, punch_timer: 0.0, punch_count: 0, punch_anim: None, land_timer: 0.0, land_hard: false, was_air: false, fall_speed_max: 0.0, fall_air_time: 0.0, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

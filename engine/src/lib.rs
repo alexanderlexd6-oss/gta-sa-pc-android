@@ -4,6 +4,7 @@
 //! y análisis de los .img. NO renderiza el juego todavía.
 
 pub mod assets;
+pub mod audio;
 pub mod camera;
 pub mod character;
 pub mod col;
