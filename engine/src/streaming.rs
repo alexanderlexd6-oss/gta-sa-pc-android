@@ -220,6 +220,31 @@ struct CellInst {
     id: i32,
     pos: [f32; 3],
     rot: [f32; 4],
+    /// Solo LOD: distancia desde la que se dibuja (la distancia de dibujo de su modelo detallado), para que no quede un hueco.
+    min_dist: f32,
+}
+
+/// Distancia mínima de un LOD: el modelo detallado que reemplaza (misma posición, o el mismo nombre sin "LOD" muy cerca)
+/// se deja de dibujar a su distancia de dibujo, y justo ahí debe empezar el LOD. `detail` = (posición, distancia de dibujo, nombre en minúsculas).
+pub fn lod_min_dist(lod_pos: [f32; 3], lod_model: &str, detail: &[([f32; 3], f32, String)]) -> f32 {
+    const FALLBACK: f32 = 100.0;
+    let d2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+    let mut best: Option<f32> = None;
+    for (p, dist, _) in detail {
+        if d2(*p, lod_pos) < 2.5 * 2.5 {
+            best = Some(best.map_or(*dist, |b: f32| b.min(*dist)));
+        }
+    }
+    if best.is_none() {
+        let base = lod_model.to_ascii_lowercase();
+        let base = base.strip_prefix("lod").unwrap_or(&base).to_string();
+        for (p, dist, name) in detail {
+            if *name == base && d2(*p, lod_pos) < 60.0 * 60.0 {
+                best = Some(best.map_or(*dist, |b: f32| b.min(*dist)));
+            }
+        }
+    }
+    best.unwrap_or(FALLBACK)
 }
 
 pub struct Streamer {
@@ -269,7 +294,30 @@ impl Streamer {
         for i in w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| i.interior == 0) {
             let Some(d) = w.defs.get(&i.id) else { continue };
             let target = if d.model.to_ascii_lowercase().starts_with("lod") { &mut lod_cells } else { &mut cells };
-            target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot });
+            target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot, min_dist: 0.0 });
+        }
+        // Cada LOD empieza a dibujarse donde termina su modelo detallado.
+        let mut detail_by_cell: HashMap<Cell, Vec<([f32; 3], f32, String)>> = HashMap::new();
+        for (cell, list) in &cells {
+            let v: Vec<_> = list
+                .iter()
+                .filter_map(|i| w.defs.get(&i.id).map(|d| (i.pos, if d.draw_dist > 0.0 { d.draw_dist } else { DEFAULT_DRAW_DIST }, d.model.to_ascii_lowercase())))
+                .collect();
+            detail_by_cell.insert(*cell, v);
+        }
+        for (cell, list) in lod_cells.iter_mut() {
+            let mut near: Vec<([f32; 3], f32, String)> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(v) = detail_by_cell.get(&(cell.0 + dx, cell.1 + dy)) {
+                        near.extend(v.iter().cloned());
+                    }
+                }
+            }
+            for i in list.iter_mut() {
+                let name = w.defs.get(&i.id).map(|d| d.model.as_str()).unwrap_or("");
+                i.min_dist = lod_min_dist(i.pos, name, &near);
+            }
         }
         let img_path = find_ci(game_dir, "models/gta3.img").ok_or("no se encontro models/gta3.img")?;
         let mut reader = BufReader::new(File::open(&img_path).map_err(|e| e.to_string())?);
@@ -639,10 +687,10 @@ impl Streamer {
     fn load_cell(&mut self, cell: Cell, out: &mut Vec<StreamMsg>) {
         let lod = is_lod_key(cell);
         let source = if lod { &self.lod_cells } else { &self.cells };
-        let insts: Vec<(i32, [f32; 3], [f32; 4])> = source.get(&base_cell(cell)).map(|v| v.iter().map(|i| (i.id, i.pos, i.rot)).collect()).unwrap_or_default();
+        let insts: Vec<(i32, [f32; 3], [f32; 4], f32)> = source.get(&base_cell(cell)).map(|v| v.iter().map(|i| (i.id, i.pos, i.rot, i.min_dist)).collect()).unwrap_or_default();
         let (mut new_models, mut new_images, mut instances, mut used) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut new_cols = Vec::new();
-        for (id, pos, rot) in insts {
+        for (id, pos, rot, min_dist) in insts {
             if self.failed.contains(&id) {
                 continue;
             }
@@ -671,7 +719,7 @@ impl Streamer {
             }
             let draw_dist = self.defs.get(&id).map(|d| d.draw_dist).filter(|d| *d > 0.0).unwrap_or(DEFAULT_DRAW_DIST);
             used.push(id);
-            instances.push(StreamInstance { model: id, pos, rot, draw_dist, min_dist: if lod { LOD_MIN_DIST } else { 0.0 } });
+            instances.push(StreamInstance { model: id, pos, rot, draw_dist, min_dist: if lod { min_dist } else { 0.0 } });
         }
         self.res.add_cell(cell, used);
         if !new_images.is_empty() {
@@ -723,6 +771,18 @@ pub fn run(game_dir: &Path, cam: Arc<Mutex<[f32; 2]>>, tx: mpsc::Sender<StreamMs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lod_starts_where_its_detail_model_stops() {
+        let detail = vec![
+            ([100.0, 100.0, 5.0], 130.0, "fighotblok3_lan".to_string()),
+            ([100.0, 100.0, 5.0], 90.0, "otro".to_string()),
+            ([500.0, 0.0, 0.0], 200.0, "bbd3".to_string()),
+        ];
+        assert_eq!(lod_min_dist([100.0, 101.0, 5.0], "LODfighotblok3_LAn", &detail), 90.0, "misma posición: el menor");
+        assert_eq!(lod_min_dist([520.0, 0.0, 0.0], "LODbbd3", &detail), 200.0, "mismo nombre cerca");
+        assert_eq!(lod_min_dist([900.0, 900.0, 0.0], "LODsolo", &detail), 100.0, "sin detallado: valor por defecto");
+    }
 
     #[test]
     fn cells_and_distances() {
