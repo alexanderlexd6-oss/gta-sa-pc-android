@@ -227,7 +227,7 @@ struct CellInst {
 /// Distancia mínima de un LOD: el modelo detallado que reemplaza (misma posición, o el mismo nombre sin "LOD" muy cerca)
 /// se deja de dibujar a su distancia de dibujo, y justo ahí debe empezar el LOD. `detail` = (posición, distancia de dibujo, nombre en minúsculas).
 pub fn lod_min_dist(lod_pos: [f32; 3], lod_model: &str, detail: &[([f32; 3], f32, String)]) -> f32 {
-    const FALLBACK: f32 = 100.0;
+    const FALLBACK: f32 = 0.0;
     let d2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
     let mut best: Option<f32> = None;
     for (p, dist, _) in detail {
@@ -240,6 +240,14 @@ pub fn lod_min_dist(lod_pos: [f32; 3], lod_model: &str, detail: &[([f32; 3], f32
         let base = base.strip_prefix("lod").unwrap_or(&base).to_string();
         for (p, dist, name) in detail {
             if *name == base && d2(*p, lod_pos) < 60.0 * 60.0 {
+                best = Some(best.map_or(*dist, |b: f32| b.min(*dist)));
+            }
+        }
+    }
+    if best.is_none() {
+        // Sin pareja segura: cualquier detallado a menos de 15 m (el origen del LOD puede no coincidir).
+        for (p, dist, _) in detail {
+            if d2(*p, lod_pos) < 15.0 * 15.0 {
                 best = Some(best.map_or(*dist, |b: f32| b.min(*dist)));
             }
         }
@@ -757,7 +765,12 @@ pub fn run(game_dir: &Path, cam: Arc<Mutex<[f32; 2]>>, tx: mpsc::Sender<StreamMs
         out.clear();
         if DIAG_REQUEST.swap(false, Ordering::Relaxed) {
             let _ = std::fs::create_dir_all("/storage/emulated/0/GTASA-engine-logs");
-            let _ = std::fs::write("/storage/emulated/0/GTASA-engine-logs/diag_mapa.txt", s.diag(pos));
+            {
+                let txt = s.diag(pos);
+                let _ = std::fs::write("/storage/emulated/0/GTASA-engine-logs/diag_mapa.txt", &txt);
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let _ = std::fs::write(format!("/storage/emulated/0/GTASA-engine-logs/diag_mapa_{}.txt", t), &txt);
+            }
         }
         let worked = s.step(pos, &mut out);
         for m in out.drain(..) {
@@ -782,7 +795,7 @@ mod tests {
         ];
         assert_eq!(lod_min_dist([100.0, 101.0, 5.0], "LODfighotblok3_LAn", &detail), 90.0, "misma posición: el menor");
         assert_eq!(lod_min_dist([520.0, 0.0, 0.0], "LODbbd3", &detail), 200.0, "mismo nombre cerca");
-        assert_eq!(lod_min_dist([900.0, 900.0, 0.0], "LODsolo", &detail), 100.0, "sin detallado: valor por defecto");
+        assert_eq!(lod_min_dist([900.0, 900.0, 0.0], "LODsolo", &detail), 0.0, "sin detallado: siempre visible (no desaparece al acercarse)");
     }
 
     #[test]
