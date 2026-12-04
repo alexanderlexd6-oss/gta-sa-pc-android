@@ -35,13 +35,19 @@ struct VOut { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @loca
     return o;
 }
 @fragment fn fs_mesh(in: VOut) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
+    let t = textureSample(tex, samp, in.uv);
+    // La transparencia de los vertices solo cuenta donde la textura es transparente; en texeles opacos se ignora
+    // (si no, las partes de arriba de paredes con alfa de vertice bajo desaparecen).
+    let va = select(1.0, in.color.a, t.a < 0.99);
+    let c = vec4<f32>(t.rgb * in.color.rgb, t.a * va) * matu.tint;
     if (c.a < 0.1) { discard; }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
     return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), 1.0);
 }
 @fragment fn fs_decal(in: VOut) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, in.uv) * in.color * matu.tint;
+    let t = textureSample(tex, samp, in.uv);
+    let va = select(1.0, in.color.a, t.a < 0.99);
+    let c = vec4<f32>(t.rgb * in.color.rgb, t.a * va) * matu.tint;
     if (c.a < 0.02) { discard; }
     let f = clamp((in.depth - frame_u.fog.x) / max(frame_u.fog.y - frame_u.fog.x, 1.0), 0.0, 1.0);
     return vec4<f32>(mix(c.rgb, frame_u.fog_color.rgb, f), c.a);
