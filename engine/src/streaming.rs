@@ -283,6 +283,9 @@ pub struct Streamer {
     dropped: Vec<(String, i32, i32, [f32; 3])>,
     /// Detalle de lotes/texturas del ultimo modelo cargado (solo para el diagnostico).
     last_info: String,
+    /// Colisiones que no se pudieron leer (modelo, error) para el diagnostico.
+    col_errors: Vec<String>,
+    col_error_count: usize,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -384,6 +387,8 @@ impl Streamer {
             world_summary,
             dropped,
             last_info: String::new(),
+            col_errors: Vec::new(),
+            col_error_count: 0,
             defs: w.defs,
             cells,
             lod_cells,
@@ -556,6 +561,7 @@ impl Streamer {
         for (d, l) in near.iter().take(300) {
             out.push_str(&format!("dist={:.0} {}\n", d, l));
         }
+        out.push_str(&format!("\nCOLISIONES ILEGIBLES: {} (primeras: {})\n", self.col_error_count, self.col_errors.join(" | ")));
         // Calles cercanas: tamaño real de su malla (para ver si falta geometria o esta mal medida).
         road_defs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         out.push_str("\nMALLAS DE CALLES CERCANAS (centro local, radio, caja local, triangulos, materiales con textura/sin ella):\n");
@@ -575,6 +581,13 @@ impl Streamer {
                         def.model, dist, pos[0], pos[1], m.vertices.len(), m.indices.len() / 3, m.bound_radius, m.bound_center[0], m.bound_center[1], m.bound_center[2], lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], m.batches.len(), tex
                     ));
                     out.push_str(&format!("    {}\n", self.last_info));
+                    match self.load_collision(&def.model) {
+                        Some(c) => out.push_str(&format!(
+                            "    COLISION: tris={} cajas={} caja x {:.0}..{:.0} y {:.0}..{:.0} z {:.1}..{:.1} (visual z {:.1}..{:.1})\n",
+                            c.triangles.len(), c.boxes.len(), c.bbox.0[0], c.bbox.1[0], c.bbox.0[1], c.bbox.1[1], c.bbox.0[2], c.bbox.1[2], lo[2], hi[2]
+                        )),
+                        None => out.push_str("    COLISION: NINGUNA\n"),
+                    }
                 }
                 None => out.push_str(&format!("{} dist={:.0}: NO SE PUDO CARGAR\n", def.model, dist)),
             }
@@ -610,7 +623,16 @@ impl Streamer {
             self.col_cache.insert(file.name.clone(), bytes);
         }
         let bytes = self.col_cache.get(&file.name)?;
-        let m = col::parse_col_entry(bytes.get(ce.start..ce.start.checked_add(ce.len)?)?).ok()?;
+        let m = match col::parse_col_entry(bytes.get(ce.start..ce.start.checked_add(ce.len)?)?) {
+            Ok(m) => m,
+            Err(e) => {
+                self.col_error_count += 1;
+                if self.col_errors.len() < 30 {
+                    self.col_errors.push(format!("{model_name}: {e}"));
+                }
+                return None;
+            }
+        };
         let mesh = CollisionMesh::from_col(&m);
         (!mesh.is_empty()).then_some(mesh)
     }
@@ -736,9 +758,30 @@ impl Streamer {
                         }
                     }
                     let total = (im.rgba.len() / 4).max(1);
+                    let (mut zlo, mut zhi) = (f32::MAX, f32::MIN);
+                    for k in b.first_index as usize..(b.first_index + b.index_count) as usize {
+                        if let Some(v) = sm.indices.get(k).and_then(|&i| sm.vertices.get(i as usize)) {
+                            zlo = zlo.min(v.pos[2]);
+                            zhi = zhi.max(v.pos[2]);
+                        }
+                    }
+                    let half = |top: bool| -> (u64, u64) {
+                        let row = im.width as usize * 4;
+                        let h = im.height as usize;
+                        let (a, z) = if top { (0, h / 2) } else { (h / 2, h) };
+                        let (mut l, mut al, mut c) = (0u64, 0u64, 0u64);
+                        for p in im.rgba.get(a * row..z * row).unwrap_or(&[]).chunks_exact(4) {
+                            l += (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3;
+                            al += p[3] as u64;
+                            c += 1;
+                        }
+                        if c == 0 { (0, 0) } else { (l / c, al / c) }
+                    };
+                    let (tl, ta) = half(true);
+                    let (bl, ba) = half(false);
                     format!(
-                        "[{} {}x{} tri={} transp={}% medio={} color={:?} decal={}]",
-                        im.name, im.width, im.height, b.index_count / 3, clear * 100 / total, if n > 0 { sum / n } else { 0 }, b.color, crate::pixels::is_dark_decal(&im.rgba)
+                        "[{} {}x{} tri={} z {:.1}..{:.1} transp={}% medio={} arriba(luz {} alfa {}) abajo(luz {} alfa {}) color={:?} decal={}]",
+                        im.name, im.width, im.height, b.index_count / 3, zlo, zhi, clear * 100 / total, if n > 0 { sum / n } else { 0 }, tl, ta, bl, ba, b.color, crate::pixels::is_dark_decal(&im.rgba)
                     )
                 }
                 None => format!("[sin textura tri={} color={:?}]", b.index_count / 3, b.color),
