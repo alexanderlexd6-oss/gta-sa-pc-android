@@ -279,6 +279,8 @@ pub struct Streamer {
     tex_index: HashMap<String, String>,
     /// Resumen de lo leído del mapa (IPL que fallaron, instancias sin definición).
     world_summary: String,
+    /// Instancias descartadas por tener interior != 0: (modelo, id, interior, posicion), para el diagnostico.
+    dropped: Vec<(String, i32, i32, [f32; 3])>,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -299,8 +301,17 @@ impl Streamer {
         let w = world::load_world(game_dir)?;
         let mut cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
         let mut lod_cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
-        for i in w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| world::is_exterior(i)) {
+        let mut dropped: Vec<(String, i32, i32, [f32; 3])> = Vec::new();
+        for i in w.text_instances.iter().chain(w.binary_instances.iter()) {
             let Some(d) = w.defs.get(&i.id) else { continue };
+            if !world::is_exterior(i) {
+                // Una calle con "interior" distinto de 0 sigue siendo calle: se dibuja igual (faltaban tramos enteros).
+                let is_road = d.model.to_ascii_lowercase().contains("road") && i.pos[2] > -20.0 && i.pos[2] < 150.0;
+                dropped.push((d.model.clone(), i.id, i.interior, i.pos));
+                if !is_road {
+                    continue;
+                }
+            }
             let target = if d.model.to_ascii_lowercase().starts_with("lod") { &mut lod_cells } else { &mut cells };
             target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot, min_dist: 0.0 });
         }
@@ -373,6 +384,7 @@ impl Streamer {
         );
         let mut s = Self {
             world_summary,
+            dropped,
             defs: w.defs,
             cells,
             lod_cells,
@@ -533,6 +545,17 @@ impl Streamer {
         for (_, l) in rows.iter().take(3000) {
             out.push_str(l);
             out.push('\n');
+        }
+        out.push_str("\nDESCARTADAS POR INTERIOR != 0 a menos de 300 m (modelo id interior xy z):\n");
+        let mut near: Vec<(f32, String)> = self
+            .dropped
+            .iter()
+            .map(|(n, id, int, p)| (((p[0] - cam[0]).powi(2) + (p[1] - cam[1]).powi(2)).sqrt(), format!("{} id={} interior={} xy={:.0},{:.0} z={:.1}", n, id, int, p[0], p[1], p[2])))
+            .filter(|(d, _)| *d <= 300.0)
+            .collect();
+        near.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (d, l) in near.iter().take(300) {
+            out.push_str(&format!("dist={:.0} {}\n", d, l));
         }
         // Calles cercanas: tamaño real de su malla (para ver si falta geometria o esta mal medida).
         road_defs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
