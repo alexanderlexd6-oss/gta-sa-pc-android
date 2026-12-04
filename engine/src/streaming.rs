@@ -291,7 +291,7 @@ impl Streamer {
         let w = world::load_world(game_dir)?;
         let mut cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
         let mut lod_cells: HashMap<Cell, Vec<CellInst>> = HashMap::new();
-        for i in w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| i.interior == 0) {
+        for i in w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| world::is_exterior(i)) {
             let Some(d) = w.defs.get(&i.id) else { continue };
             let target = if d.model.to_ascii_lowercase().starts_with("lod") { &mut lod_cells } else { &mut cells };
             target.entry(cell_of(i.pos[0], i.pos[1])).or_default().push(CellInst { id: i.id, pos: i.pos, rot: i.rot, min_dist: 0.0 });
@@ -355,11 +355,12 @@ impl Streamer {
         let total_inst = w.text_instances.len() + w.binary_instances.len();
         let unresolved = w.text_instances.iter().chain(w.binary_instances.iter()).filter(|i| !w.defs.contains_key(&i.id)).count();
         let world_summary = format!(
-            "IPL BINARIOS {} FALLOS {} SIN DEFINICION {}/{} {}",
+            "IPL BINARIOS {} FALLOS {} SIN DEFINICION {}/{} (BIN CON INTERIOR!=0: {}) {}",
             w.binary_files,
             w.binary_failed,
             unresolved,
             total_inst,
+            w.binary_instances.iter().filter(|i| i.interior != 0).count(),
             w.binary_first_error.clone().unwrap_or_default().to_ascii_uppercase()
         );
         let mut s = Self {

@@ -143,7 +143,7 @@ pub fn load_map_scene(game_dir: &Path, center: [f32; 2], radius: f32, max_instan
         .text_instances
         .iter()
         .chain(world.binary_instances.iter())
-        .filter(|i| i.interior == 0)
+        .filter(|i| crate::world::is_exterior(i))
         .filter_map(|i| {
             let d = world.defs.get(&i.id)?;
             if d.model.to_ascii_lowercase().starts_with("lod") {

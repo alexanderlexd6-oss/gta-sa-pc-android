@@ -162,6 +162,12 @@ pub struct Inst {
     pub lod: i32,
 }
 
+/// Instancia del mundo exterior: las de IPL de texto con interior 0 y todas las de los IPL binarios de streaming
+/// (los interiores van en gta_int.img; en los binarios de gta3.img ese campo no marca interiores).
+pub fn is_exterior(i: &Inst) -> bool {
+    i.model.is_none() || i.interior == 0
+}
+
 /// Lee la sección `inst` de un IPL de texto: id, modelo, interior, x, y, z, rx, ry, rz, rw, lod.
 pub fn parse_ipl_text(text: &str) -> Vec<Inst> {
     let mut out = Vec::new();
@@ -326,7 +332,7 @@ pub fn report_lines(w: &World, dff_names: &HashSet<String>, txd_names: &HashSet<
         return l;
     }
     let unresolved = all().filter(|i| !w.defs.contains_key(&i.id)).count();
-    let exterior = all().filter(|i| i.interior == 0).count();
+    let exterior = all().filter(|i| is_exterior(i)).count();
     l.push(format!(
         "TOTAL {} INSTANCIAS: {} EXTERIORES, {} SIN DEFINICION IDE ({:.1}%)",
         total,
@@ -350,7 +356,7 @@ pub fn report_lines(w: &World, dff_names: &HashSet<String>, txd_names: &HashSet<
         w.defs.len()
     ));
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for i in all().filter(|i| i.interior == 0) {
+    for i in all().filter(|i| is_exterior(i)) {
         for k in 0..2 {
             lo[k] = lo[k].min(i.pos[k]);
             hi[k] = hi[k].max(i.pos[k]);
