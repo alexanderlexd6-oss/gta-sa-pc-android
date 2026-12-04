@@ -281,6 +281,8 @@ pub struct Streamer {
     world_summary: String,
     /// Instancias descartadas por tener interior != 0: (modelo, id, interior, posicion), para el diagnostico.
     dropped: Vec<(String, i32, i32, [f32; 3])>,
+    /// Detalle de lotes/texturas del ultimo modelo cargado (solo para el diagnostico).
+    last_info: String,
     /// Diagnóstico de la primera palmera cargada, pendiente de enviar.
     pending_debug: Option<String>,
     debug_sent: bool,
@@ -381,6 +383,7 @@ impl Streamer {
         let mut s = Self {
             world_summary,
             dropped,
+            last_info: String::new(),
             defs: w.defs,
             cells,
             lod_cells,
@@ -524,7 +527,7 @@ impl Streamer {
                     } else {
                         "ok"
                     };
-                    if !lod && dist <= 220.0 && name.to_ascii_lowercase().contains("road") {
+                    if !lod && dist <= 220.0 && { let l = name.to_ascii_lowercase(); l.contains("road") || l.contains("skate") || l.contains("alpha") || l.contains("trans") || l.contains("fence") } {
                         if let Some(d) = def {
                             road_defs.push((dist, d.clone(), i.pos));
                         }
@@ -556,7 +559,7 @@ impl Streamer {
         // Calles cercanas: tamaño real de su malla (para ver si falta geometria o esta mal medida).
         road_defs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         out.push_str("\nMALLAS DE CALLES CERCANAS (centro local, radio, caja local, triangulos, materiales con textura/sin ella):\n");
-        for (dist, def, pos) in road_defs.into_iter().take(40) {
+        for (dist, def, pos) in road_defs.into_iter().take(60) {
             match self.load_model_inner(&def) {
                 Some((m, _, _)) => {
                     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -571,6 +574,7 @@ impl Streamer {
                         "{} dist={:.0} en {:.0},{:.0} verts={} tris={} radio={:.0} centro=({:.0},{:.0},{:.0}) caja x {:.0}..{:.0} y {:.0}..{:.0} z {:.0}..{:.0} lotes={} con textura={}\n",
                         def.model, dist, pos[0], pos[1], m.vertices.len(), m.indices.len() / 3, m.bound_radius, m.bound_center[0], m.bound_center[1], m.bound_center[2], lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], m.batches.len(), tex
                     ));
+                    out.push_str(&format!("    {}\n", self.last_info));
                 }
                 None => out.push_str(&format!("{} dist={:.0}: NO SE PUDO CARGAR\n", def.model, dist)),
             }
@@ -716,6 +720,31 @@ impl Streamer {
             self.pending_debug = Some(sm.debug.clone());
         }
 
+        self.last_info = sm
+            .batches
+            .iter()
+            .map(|b| match b.image.and_then(|i| sm.images.get(i)) {
+                Some(im) => {
+                    let (mut clear, mut sum, mut n) = (0usize, 0u64, 0u64);
+                    for p in im.rgba.chunks_exact(4) {
+                        if p[3] < 230 {
+                            clear += 1;
+                        }
+                        if p[3] > 25 {
+                            sum += (p[0] as u64 + p[1] as u64 + p[2] as u64) / 3;
+                            n += 1;
+                        }
+                    }
+                    let total = (im.rgba.len() / 4).max(1);
+                    format!(
+                        "[{} {}x{} tri={} transp={}% medio={} color={:?} decal={}]",
+                        im.name, im.width, im.height, b.index_count / 3, clear * 100 / total, if n > 0 { sum / n } else { 0 }, b.color, crate::pixels::is_dark_decal(&im.rgba)
+                    )
+                }
+                None => format!("[sin textura tri={} color={:?}]", b.index_count / 3, b.color),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         let (mut new_images, mut all_ids, mut local_to_global) = (Vec::new(), Vec::new(), Vec::new());
         for im in sm.images {
             let key = format!("{}/{}", txd_key, im.name).to_ascii_lowercase();
