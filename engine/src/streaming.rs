@@ -481,7 +481,8 @@ impl Streamer {
     }
 
     /// Texto de diagnóstico: todas las instancias del IPL a menos de 400 m de la cámara y qué pasa con cada una.
-    pub fn diag(&self, cam: [f32; 2]) -> String {
+    pub fn diag(&mut self, cam: [f32; 2]) -> String {
+        let mut road_defs: Vec<(f32, ObjDef, [f32; 3])> = Vec::new();
         let loaded = self.res.loaded_cells();
         let mut rows: Vec<(f32, String)> = Vec::new();
         let (mut n_missing_cell, mut n_failed, mut n_nomodel, mut n_hour) = (0, 0, 0, 0);
@@ -515,7 +516,12 @@ impl Streamer {
                     } else {
                         "ok"
                     };
-                    rows.push((dist, format!("{} {} id={} dist={:.0} dibujo={:.0} z={:.1} {}", if lod { "LOD" } else { "DET" }, name, i.id, dist, draw, i.pos[2], state)));
+                    if !lod && dist <= 220.0 && name.to_ascii_lowercase().contains("road") {
+                        if let Some(d) = def {
+                            road_defs.push((dist, d.clone(), i.pos));
+                        }
+                    }
+                    rows.push((dist, format!("{} {} id={} dist={:.0} dibujo={:.0} z={:.1} {} xy={:.0},{:.0}", if lod { "LOD" } else { "DET" }, name, i.id, dist, draw, i.pos[2], state, i.pos[0], i.pos[1])));
                 }
             }
         }
@@ -527,6 +533,28 @@ impl Streamer {
         for (_, l) in rows.iter().take(3000) {
             out.push_str(l);
             out.push('\n');
+        }
+        // Calles cercanas: tamaño real de su malla (para ver si falta geometria o esta mal medida).
+        road_defs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        out.push_str("\nMALLAS DE CALLES CERCANAS (centro local, radio, caja local, triangulos, materiales con textura/sin ella):\n");
+        for (dist, def, pos) in road_defs.into_iter().take(40) {
+            match self.load_model_inner(&def) {
+                Some((m, _, _)) => {
+                    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                    for v in &m.vertices {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(v.pos[k]);
+                            hi[k] = hi[k].max(v.pos[k]);
+                        }
+                    }
+                    let tex = m.batches.iter().filter(|b| b.image.is_some()).count();
+                    out.push_str(&format!(
+                        "{} dist={:.0} en {:.0},{:.0} verts={} tris={} radio={:.0} centro=({:.0},{:.0},{:.0}) caja x {:.0}..{:.0} y {:.0}..{:.0} z {:.0}..{:.0} lotes={} con textura={}\n",
+                        def.model, dist, pos[0], pos[1], m.vertices.len(), m.indices.len() / 3, m.bound_radius, m.bound_center[0], m.bound_center[1], m.bound_center[2], lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], m.batches.len(), tex
+                    ));
+                }
+                None => out.push_str(&format!("{} dist={:.0}: NO SE PUDO CARGAR\n", def.model, dist)),
+            }
         }
         out
     }
