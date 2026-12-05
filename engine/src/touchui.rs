@@ -19,6 +19,13 @@ pub enum Button {
     Enter,
     Accel,
     Brake,
+    Sounds,
+    BankPrev,
+    BankNext,
+    SndPrev,
+    SndNext,
+    SndHear,
+    SndUse,
 }
 
 /// Qué pantalla se está viendo y qué controles tiene sentido mostrar.
@@ -26,7 +33,7 @@ pub enum Button {
 pub enum UiMode {
     Report,
     Model,
-    Map { walking: bool, has_cj: bool, car: CarUi },
+    Map { walking: bool, has_cj: bool, car: CarUi, snd: bool },
 }
 
 /// Relación del jugador con el coche: lejos, a menos de unos pasos (se puede entrar) o conduciéndolo.
@@ -85,7 +92,7 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
             v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));
             v.push(it(Button::Capture, rect(col_x, 1.5 * u, 3.4 * u, 1.0 * u), "CAPTURA"));
         }
-        UiMode::Map { walking, has_cj, car } => {
+        UiMode::Map { walking, has_cj, car, snd } => {
             v.push(it(Button::View, rect(col_x, 0.3 * u, 3.4 * u, 1.0 * u), "VISTA"));
             v.push(it(Button::Capture, rect(col_x, 1.5 * u, 3.4 * u, 1.0 * u), "CAPTURA"));
             v.push(it(Button::Mode, rect(col_x, 2.7 * u, 3.4 * u, 1.0 * u), if walking { "VOLAR" } else { "CAMINAR" }));
@@ -104,6 +111,15 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
                 if has_cj {
                     v.push(it(Button::Punch, Shape::Circle { cx: w - 5.0 * u, cy: h - 3.9 * u, r: 0.9 * u }, "GOLPE"));
                     v.push(it(Button::Body, rect(w * 0.5 - 1.5 * u, 0.3 * u, 3.0 * u, 0.9 * u), "CUERPO"));
+                    v.push(it(Button::Sounds, rect(w * 0.5 + 1.7 * u, 0.3 * u, 3.3 * u, 0.9 * u), if snd { "CERRAR" } else { "SONIDOS" }));
+                    if snd {
+                        // Explorador de sonidos: fila de botones sobre los de animación.
+                        let (bw, gap, y0) = (1.75 * u, 0.1 * u, h - 2.9 * u);
+                        let labels = [(Button::BankPrev, "BCO-"), (Button::BankNext, "BCO+"), (Button::SndPrev, "SON-"), (Button::SndNext, "SON+"), (Button::SndHear, "OIR"), (Button::SndUse, "USAR")];
+                        for (i, (b, l)) in labels.iter().enumerate() {
+                            v.push(it(*b, rect(4.15 * u + i as f32 * (bw + gap), y0, bw, 1.1 * u), l));
+                        }
+                    }
                     v.push(it(Button::AnimPrev, rect(w * 0.5 - 3.3 * u, h - 1.5 * u, 3.0 * u, 1.1 * u), "< ANIM"));
                     v.push(it(Button::AnimNext, rect(w * 0.5 + 0.3 * u, h - 1.5 * u, 3.0 * u, 1.1 * u), "ANIM >"));
                 }
@@ -231,7 +247,7 @@ pub fn render(w: f32, h: f32, out_w: usize, out_h: usize, state: &UiState) -> Ve
             Button::Gameplay => ([30, 140, 60], [190, 255, 200]),
             Button::Capture => ([40, 90, 170], [190, 215, 255]),
             Button::Jump | Button::Accel => ([200, 120, 30], [255, 225, 180]),
-            Button::Enter => ([30, 140, 60], [190, 255, 200]),
+            Button::Enter | Button::SndUse => ([30, 140, 60], [190, 255, 200]),
             Button::Run | Button::Brake | Button::Punch => ([170, 60, 60], [255, 200, 200]),
             _ => ([40, 40, 48], [220, 220, 230]),
         };
@@ -274,9 +290,10 @@ mod tests {
 
     const W: f32 = 2300.0;
     const H: f32 = 1080.0;
-    const WALK: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::None };
-    const DRIVE: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Driving };
-    const NEAR: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Near };
+    const WALK: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::None, snd: false };
+    const DRIVE: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Driving, snd: false };
+    const NEAR: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::Near, snd: false };
+    const SND: UiMode = UiMode::Map { walking: true, has_cj: true, car: CarUi::None, snd: true };
 
     #[test]
     fn jump_and_run_buttons_are_hit_at_bottom_right() {
@@ -295,7 +312,7 @@ mod tests {
 
     #[test]
     fn walking_only_buttons_hidden_when_flying() {
-        let fly = UiMode::Map { walking: false, has_cj: true, car: CarUi::None };
+        let fly = UiMode::Map { walking: false, has_cj: true, car: CarUi::None, snd: false };
         let u = unit(W, H);
         assert_eq!(hit(W, H, fly, W - 2.0 * u, H - 2.0 * u), None);
         assert!(layout(W, H, fly).iter().all(|i| i.button != Button::Jump && i.button != Button::AnimNext));
@@ -327,7 +344,7 @@ mod tests {
 
     #[test]
     fn all_buttons_fit_inside_the_screen_and_do_not_overlap() {
-        for mode in [UiMode::Report, UiMode::Model, WALK, DRIVE, NEAR] {
+        for mode in [UiMode::Report, UiMode::Model, WALK, DRIVE, NEAR, SND] {
             let items = layout(W, H, mode);
             let boxes: Vec<(f32, f32, f32, f32)> = items
                 .iter()
@@ -344,6 +361,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sound_explorer_buttons_appear_only_when_open() {
+        assert!(layout(W, H, WALK).iter().all(|i| i.button != Button::SndNext));
+        assert!(layout(W, H, WALK).iter().any(|i| i.button == Button::Sounds && i.label == "SONIDOS"));
+        let items = layout(W, H, SND);
+        for b in [Button::BankPrev, Button::BankNext, Button::SndPrev, Button::SndNext, Button::SndHear, Button::SndUse] {
+            assert!(items.iter().any(|i| i.button == b), "{b:?}");
+        }
+        assert!(items.iter().any(|i| i.button == Button::Sounds && i.label == "CERRAR"));
     }
 
     #[test]

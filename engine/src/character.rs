@@ -392,6 +392,23 @@ pub fn world_matrix(pos: [f32; 3], yaw: f32, ground_offset: f32) -> math::Mat4 {
     math::mul(&math::translation(pos[0], pos[1], pos[2] + ground_offset), &math::rotation_z(yaw - std::f32::consts::FRAC_PI_2))
 }
 
+/// Diferencia de ángulos `a - b` llevada a (-PI, PI].
+pub fn angle_diff(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let mut d = (a - b) % TAU;
+    if d > PI {
+        d -= TAU;
+    } else if d <= -PI {
+        d += TAU;
+    }
+    d
+}
+
+/// Gira `cur` hacia `target` por el camino corto, como mucho `max_step` radianes.
+pub fn turn_toward(cur: f32, target: f32, max_step: f32) -> f32 {
+    cur + angle_diff(target, cur).clamp(-max_step, max_step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +451,17 @@ mod tests {
         let m = world_matrix([10.0, 20.0, 5.0], 0.0, 0.9);
         let p = math::transform(&m, [0.0, 1.0, 0.0, 1.0]);
         assert!((p[0] - 11.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4 && (p[2] - 5.9).abs() < 1e-4, "{p:?}");
+    }
+
+    #[test]
+    fn angles_turn_the_short_way() {
+        use std::f32::consts::PI;
+        assert!((angle_diff(0.1, 2.0 * PI - 0.1) - 0.2).abs() < 1e-4);
+        assert!((angle_diff(2.0 * PI - 0.1, 0.1) + 0.2).abs() < 1e-4);
+        assert!((turn_toward(0.0, 3.0, 0.5) - 0.5).abs() < 1e-6);
+        assert!((turn_toward(0.0, -3.0, 0.5) + 0.5).abs() < 1e-6);
+        assert!((turn_toward(0.0, 0.2, 0.5) - 0.2).abs() < 1e-6);
+        // Cruzar el salto de 2*PI no da la vuelta larga.
+        assert!(turn_toward(6.2, 0.1, 0.3) > 6.2);
     }
 }

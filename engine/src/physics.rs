@@ -246,11 +246,17 @@ pub struct Player {
     pub no_ground_time: f32,
     /// Trepando un muro: (punto de salida, destino, dirección horizontal, tiempo, duración).
     pub climb: Option<Climb>,
+    /// Hacia dónde mira el personaje (XY unitario): sirve para trepar aunque no se empuje el stick.
+    pub facing: [f32; 2],
+    /// Segundos hasta poder volver a agarrarse a un borde (evita engancharse dos veces seguidas).
+    pub grab_cooldown: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Climb {
     pub from: [f32; 3],
+    /// Punto pegado al muro donde empieza la subida (mismo nivel que `from`).
+    pub wall: [f32; 2],
     pub to: [f32; 3],
     pub dir: [f32; 2],
     pub t: f32,
@@ -274,9 +280,13 @@ const MAX_DROP: f32 = 400.0;
 /// Radio del cuerpo: distancia a la que se frena ante una pared.
 pub const RADIUS: f32 = 0.35;
 
+fn probe_at(world: &CollisionWorld, xy: [f32; 2], base: f32) -> Option<(f32, f32, f32)> {
+    world.ground_height(xy[0], xy[1], base + MAX_CLIMB + 0.3, MAX_CLIMB + 0.3).map(|z| (xy[0], xy[1], z))
+}
+
 impl Player {
     pub fn new(pos: [f32; 3]) -> Self {
-        Self { pos, vz: 0.0, on_ground: false, no_ground: false, no_ground_time: 0.0, climb: None }
+        Self { pos, vz: 0.0, on_ground: false, no_ground: false, no_ground_time: 0.0, climb: None, facing: [0.0, 0.0], grab_cooldown: 0.0 }
     }
 
     /// ¿Hay una pared en el camino de este desplazamiento? Se lanzan rayos a dos alturas (por encima de lo que
@@ -293,50 +303,106 @@ impl Player {
         })
     }
 
-    /// ¿Hay un muro delante con un borde de hasta `MAX_CLIMB` metros por encima de los pies? Devuelve el destino.
-    fn find_climb(&self, world: &CollisionWorld, wish: [f32; 2]) -> Option<Climb> {
-        let len = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
+    /// ¿Hay delante un muro de verdad (ancho y continuo, no un poste ni una farola) con un borde plano arriba
+    /// donde caben los pies? `in_air`: agarrarse a un borde en pleno salto (alcance de las manos). Devuelve el plan.
+    fn find_climb(&self, world: &CollisionWorld, dir: [f32; 2], in_air: bool) -> Option<Climb> {
+        const REACH: f32 = 1.5;
+        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
         if len < 0.1 {
             return None;
         }
-        let d = [wish[0] / len, wish[1] / len];
-        let chest = [self.pos[0], self.pos[1], self.pos[2] + 1.0];
-        let hit = world.raycast(chest, [d[0], d[1], 0.0], 1.2)?;
-        let (tx, ty) = (self.pos[0] + d[0] * (hit + 0.5), self.pos[1] + d[1] * (hit + 0.5));
-        let top = world.ground_height(tx, ty, self.pos[2] + MAX_CLIMB + 0.3, MAX_CLIMB + 0.3)?;
-        let rise = top - self.pos[2];
-        if rise <= STEP_UP || rise > MAX_CLIMB {
+        let d = [dir[0] / len, dir[1] / len];
+        let d3 = [d[0], d[1], 0.0];
+        let side = [-d[1], d[0]];
+        let base = self.pos[2];
+        let at = |h: f32, lat: f32| [self.pos[0] + side[0] * lat, self.pos[1] + side[1] * lat, base + h];
+        // La pared tiene que estar a tres alturas y a distancias parecidas.
+        let hs = if in_air { [0.6, 1.2, 1.7] } else { [0.5, 1.0, 1.5] };
+        let mut wall = f32::MAX;
+        let mut far = 0.0f32;
+        for h in hs {
+            let hit = world.raycast(at(h, 0.0), d3, REACH)?;
+            wall = wall.min(hit);
+            far = far.max(hit);
+        }
+        if far - wall > 0.5 {
             return None;
+        }
+        // Y tener cierto ancho: a los lados también hay pared (si no, es un poste).
+        for lat in [-0.35, 0.35] {
+            let hit = world.raycast(at(1.0, lat), d3, REACH)?;
+            if (hit - wall).abs() > 0.6 {
+                return None;
+            }
+        }
+        // Borde: se busca la superficie justo detrás del muro, a varias profundidades.
+        let probe = |off: f32, lat: f32| {
+            let (tx, ty) = (self.pos[0] + d[0] * (wall + off) + side[0] * lat, self.pos[1] + d[1] * (wall + off) + side[1] * lat);
+            world.ground_height(tx, ty, base + MAX_CLIMB + 0.3, MAX_CLIMB + 0.3).map(|z| (tx, ty, z))
+        };
+        let (tx, ty, top) = [0.3, 0.55, 0.85].iter().find_map(|&off| probe(off, 0.0))?;
+        let rise = top - base;
+        let (lo, hi) = if in_air { (0.7, 2.4) } else { (STEP_UP, MAX_CLIMB) };
+        if rise <= lo || rise > hi {
+            return None;
+        }
+        // El borde es plano y ancho: hay suelo parecido un poco más allá y a los lados.
+        for (off, lat) in [(0.35, 0.0), (0.0, 0.3), (0.0, -0.3)] {
+            let (_, _, z) = probe_at(world, [tx + d[0] * off + side[0] * lat, ty + d[1] * off + side[1] * lat], base)?;
+            if (z - top).abs() > 0.4 {
+                return None;
+            }
         }
         // Encima tiene que haber hueco para el cuerpo.
-        let head = [self.pos[0], self.pos[1], top + 1.0];
-        if world.raycast(head, [d[0], d[1], 0.0], hit + 0.5).is_some() {
+        let head = [self.pos[0], self.pos[1], top + 1.1];
+        if world.raycast(head, d3, wall + 0.5).is_some() {
             return None;
         }
-        Some(Climb { from: self.pos, to: [tx, ty, top], dir: d, t: 0.0, dur: 0.7 + 0.35 * rise })
+        let stand = (wall - 0.32).max(0.0);
+        Some(Climb {
+            from: self.pos,
+            wall: [self.pos[0] + d[0] * stand, self.pos[1] + d[1] * stand],
+            to: [tx, ty, top],
+            dir: d,
+            t: 0.0,
+            dur: 0.9 + 0.3 * rise,
+        })
     }
 
     /// Avanza `dt` segundos con la velocidad horizontal deseada `wish` (m/s). `jump` solo funciona sobre el suelo.
     pub fn step(&mut self, world: &CollisionWorld, wish: [f32; 2], dt: f32, jump: bool) {
         let dt = dt.clamp(0.0, 0.1);
+        self.grab_cooldown = (self.grab_cooldown - dt).max(0.0);
         if let Some(mut c) = self.climb {
             c.t += dt;
             let k = (c.t / c.dur).clamp(0.0, 1.0);
-            // Primero sube casi recto, luego pasa por encima del borde.
-            let up = (k * 1.6).min(1.0);
-            let fwd = ((k - 0.5) * 2.0).clamp(0.0, 1.0);
-            self.pos = [
-                c.from[0] + (c.to[0] - c.from[0]) * fwd,
-                c.from[1] + (c.to[1] - c.from[1]) * fwd,
-                c.from[2] + (c.to[2] - c.from[2]) * up,
-            ];
+            // Primero se acerca al muro, luego sube pegado a él y al final pasa por encima del borde.
+            let a = (k / 0.2).min(1.0);
+            let up = ((k - 0.15) / 0.55).clamp(0.0, 1.0);
+            let fwd = ((k - 0.65) / 0.35).clamp(0.0, 1.0);
+            let (x1, y1) = (c.from[0] + (c.wall[0] - c.from[0]) * a, c.from[1] + (c.wall[1] - c.from[1]) * a);
+            self.pos = [x1 + (c.to[0] - x1) * fwd, y1 + (c.to[1] - y1) * fwd, c.from[2] + (c.to[2] - c.from[2]) * up];
             self.vz = 0.0;
             self.on_ground = true;
-            self.climb = if c.t >= c.dur { None } else { Some(c) };
+            if c.t >= c.dur {
+                self.climb = None;
+                self.grab_cooldown = 0.4;
+            } else {
+                self.climb = Some(c);
+            }
             return;
         }
+        let wlen = (wish[0] * wish[0] + wish[1] * wish[1]).sqrt();
+        let cdir = if wlen > 0.1 { wish } else { self.facing };
         if jump && self.on_ground {
-            if let Some(c) = self.find_climb(world, wish) {
+            if let Some(c) = self.find_climb(world, cdir, false) {
+                self.climb = Some(c);
+                return;
+            }
+        }
+        // En pleno salto (o cayendo despacio) contra un borde: se agarra.
+        if !self.on_ground && !self.no_ground && self.grab_cooldown <= 0.0 && wlen > 0.1 && self.vz < 3.5 && self.vz > -6.0 {
+            if let Some(c) = self.find_climb(world, wish, true) {
                 self.climb = Some(c);
                 return;
             }
@@ -595,5 +661,89 @@ mod tests {
             p.step(&w, [0.0, 0.0], 0.016, false);
         }
         assert!(p.climb.is_none() && p.pos[0] > 2.0 && (p.pos[2] - 2.0).abs() < 0.1, "pos={:?}", p.pos);
+    }
+
+    fn world_with_box(min: [f32; 3], max: [f32; 3]) -> CollisionWorld {
+        let mut w = CollisionWorld::default();
+        w.add_mesh(1, floor_mesh());
+        let b = ColModel { boxes: vec![(min, max)], ..Default::default() };
+        w.add_mesh(7, CollisionMesh::from_col(&b));
+        w.add_cell(cell_of(0.0, 0.0), vec![Placed { model: 1, pos: [0.0, 0.0, -5.0], rot: ID }, Placed { model: 7, pos: [0.0, 0.0, 0.0], rot: ID }]);
+        w
+    }
+
+    fn settle(w: &CollisionWorld, p: &mut Player) {
+        for _ in 0..40 {
+            p.step(w, [0.0, 0.0], 0.016, false);
+        }
+    }
+
+    #[test]
+    fn climbs_a_wide_box_from_standing_still_using_facing() {
+        let w = world_with_box([2.0, -5.0, 0.0], [8.0, 5.0, 2.0]);
+        let mut p = Player::new([0.8, 0.0, 0.0]);
+        settle(&w, &mut p);
+        p.facing = [1.0, 0.0];
+        p.step(&w, [0.0, 0.0], 0.016, true);
+        let c = p.climb.expect("trepa aunque no empuje el stick");
+        assert!(c.wall[0] > 1.0 && c.wall[0] < 2.0, "se pega al muro: {:?}", c.wall);
+        for _ in 0..200 {
+            p.step(&w, [0.0, 0.0], 0.016, false);
+        }
+        assert!(p.climb.is_none() && p.pos[0] > 2.0 && (p.pos[2] - 2.0).abs() < 0.1, "{:?}", p.pos);
+    }
+
+    #[test]
+    fn does_not_climb_poles_or_walls_that_are_too_tall() {
+        let pole = world_with_box([2.0, -0.1, 0.0], [2.2, 0.1, 2.0]);
+        let mut p = Player::new([0.8, 0.0, 0.0]);
+        settle(&pole, &mut p);
+        p.step(&pole, [3.0, 0.0], 0.016, true);
+        assert!(p.climb.is_none(), "un poste no se trepa");
+        let tall = world_with_box([2.0, -5.0, 0.0], [8.0, 5.0, 4.5]);
+        let mut q = Player::new([0.8, 0.0, 0.0]);
+        settle(&tall, &mut q);
+        q.step(&tall, [3.0, 0.0], 0.016, true);
+        assert!(q.climb.is_none(), "4.5 m es demasiado");
+    }
+
+    #[test]
+    fn does_not_climb_thin_slabs_with_no_room_on_top() {
+        // Muro fino (0.1 m de ancho): no hay donde apoyar los pies.
+        let w = world_with_box([2.0, -5.0, 0.0], [2.1, 5.0, 2.0]);
+        let mut p = Player::new([0.8, 0.0, 0.0]);
+        settle(&w, &mut p);
+        p.step(&w, [3.0, 0.0], 0.016, true);
+        assert!(p.climb.is_none());
+    }
+
+    #[test]
+    fn grabs_a_ledge_in_mid_jump() {
+        let w = world_with_box([2.0, -5.0, 0.0], [8.0, 5.0, 2.4]);
+        let mut p = Player::new([0.9, 0.0, 0.0]);
+        settle(&w, &mut p);
+        // 2.4 m desde el suelo: el salto directo la sube (<3 m); el agarre en el aire también.
+        p.step(&w, [3.0, 0.0], 0.016, true);
+        let mut grabbed = p.climb.is_some();
+        for _ in 0..300 {
+            p.step(&w, [0.0, 0.0], 0.016, false);
+            grabbed |= p.climb.is_some();
+        }
+        assert!(grabbed && (p.pos[2] - 2.4).abs() < 0.1, "{:?}", p.pos);
+    }
+
+    #[test]
+    fn grabs_a_higher_ledge_at_the_top_of_the_jump() {
+        let w = world_with_box([2.0, -5.0, 0.0], [8.0, 5.0, 3.4]);
+        let mut p = Player::new([0.9, 0.0, 0.0]);
+        settle(&w, &mut p);
+        p.step(&w, [3.0, 0.0], 0.016, true);
+        assert!(p.climb.is_none(), "desde el suelo 3.4 m no se alcanza");
+        let mut grabbed = false;
+        for _ in 0..120 {
+            p.step(&w, [2.0, 0.0], 0.016, false);
+            grabbed |= p.climb.is_some();
+        }
+        assert!(grabbed, "se agarra al borde en el aire: {:?}", p.pos);
     }
 }
