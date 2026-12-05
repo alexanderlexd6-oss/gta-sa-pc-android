@@ -466,7 +466,7 @@ impl App {
                 let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-6);
                 // La velocidad no salta de golpe: acelera y frena con suavidad, como el personaje del juego.
                 let cur = self.move_vel[0].hypot(self.move_vel[1]);
-                let rate = if target > cur { 9.0 } else { 14.0 };
+                let rate = if want_speed > cur { 9.0 } else { 14.0 };
                 let k = 1.0 - (-rate * dt).exp();
                 self.move_vel[0] += (dir[0] / dl * want_speed - self.move_vel[0]) * k;
                 self.move_vel[1] += (dir[1] / dl * want_speed - self.move_vel[1]) * k;
