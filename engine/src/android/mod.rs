@@ -461,16 +461,16 @@ impl App {
                 let (sy, cy) = g.camera.yaw.sin_cos();
                 let mag = (fwd * fwd + side * side).sqrt().min(1.0);
                 // Poco stick = caminar, a medias = trotar, a fondo (o botón CORRER) = esprintar.
-                let target = if mag < 0.05 { 0.0 } else if run_held || mag >= 0.85 { SPRINT_SPEED } else if mag >= 0.4 { JOG_SPEED } else { WALK_SLOW };
+                let want_speed = if mag < 0.05 { 0.0 } else if run_held || mag >= 0.85 { SPRINT_SPEED } else if mag >= 0.4 { JOG_SPEED } else { WALK_SLOW };
                 let dir = [cy * fwd + sy * side, sy * fwd - cy * side];
                 let dl = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt().max(1e-6);
                 // La velocidad no salta de golpe: acelera y frena con suavidad, como el personaje del juego.
                 let cur = self.move_vel[0].hypot(self.move_vel[1]);
                 let rate = if target > cur { 9.0 } else { 14.0 };
                 let k = 1.0 - (-rate * dt).exp();
-                self.move_vel[0] += (dir[0] / dl * target - self.move_vel[0]) * k;
-                self.move_vel[1] += (dir[1] / dl * target - self.move_vel[1]) * k;
-                if target == 0.0 && self.move_vel[0].hypot(self.move_vel[1]) < 0.15 {
+                self.move_vel[0] += (dir[0] / dl * want_speed - self.move_vel[0]) * k;
+                self.move_vel[1] += (dir[1] / dl * want_speed - self.move_vel[1]) * k;
+                if want_speed == 0.0 && self.move_vel[0].hypot(self.move_vel[1]) < 0.15 {
                     self.move_vel = [0.0, 0.0];
                 }
                 let wish = self.move_vel;
@@ -486,7 +486,7 @@ impl App {
                     let target = [p.pos[0], p.pos[1], p.pos[2] + CAM_TARGET_H];
                     g.camera.pos = [target[0] - fwd3[0] * CAM_DIST, target[1] - fwd3[1] * CAM_DIST, target[2] - fwd3[2] * CAM_DIST];
                     // La cámara se va colocando detrás del personaje cuando corre hacia un lado (si no se está moviendo a mano).
-                    if !looking && target > 0.0 && fwd > 0.3 && speed > 1.0 {
+                    if !looking && want_speed > 0.0 && fwd > 0.3 && speed > 1.0 {
                         let want = dir[1].atan2(dir[0]);
                         let d = character::angle_diff(want, g.camera.yaw);
                         g.camera.look(d * (1.8 * fwd * dt).min(1.0), 0.0);
