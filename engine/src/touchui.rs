@@ -115,7 +115,7 @@ pub fn layout(w: f32, h: f32, mode: UiMode) -> Vec<Item> {
                     if snd {
                         // Explorador de sonidos: fila de botones sobre los de animación.
                         let (bw, gap, y0) = (1.75 * u, 0.1 * u, h - 2.9 * u);
-                        let labels = [(Button::BankPrev, "BCO-"), (Button::BankNext, "BCO+"), (Button::SndPrev, "SON-"), (Button::SndNext, "SON+"), (Button::SndHear, "OIR"), (Button::SndUse, "USAR")];
+                        let labels = [(Button::BankPrev, "BCO-"), (Button::BankNext, "BCO+"), (Button::SndPrev, "SON-"), (Button::SndNext, "SON+"), (Button::SndHear, "ROL"), (Button::SndUse, "USAR")];
                         for (i, (b, l)) in labels.iter().enumerate() {
                             v.push(it(*b, rect(4.15 * u + i as f32 * (bw + gap), y0, bw, 1.1 * u), l));
                         }

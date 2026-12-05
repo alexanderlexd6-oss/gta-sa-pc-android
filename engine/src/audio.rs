@@ -185,6 +185,32 @@ impl SfxIndex {
     }
 }
 
+/// Situaciones del juego a las que se asigna un sonido: (clave del archivo, nombre en pantalla).
+pub const ROLES: [(&str, &str); 7] = [("caida", "CAIDA"), ("aterrizaje", "ATERRIZAJE"), ("salto", "SALTO"), ("golpe", "GOLPE"), ("pasos", "PASOS"), ("choque", "CHOQUE"), ("puerta", "PUERTA")];
+pub const ROLE_FALL: usize = 0;
+pub const ROLE_LAND: usize = 1;
+pub const ROLE_JUMP: usize = 2;
+pub const ROLE_PUNCH: usize = 3;
+pub const ROLE_STEP: usize = 4;
+pub const ROLE_CRASH: usize = 5;
+pub const ROLE_DOOR: usize = 6;
+
+/// Lee líneas "clave banco sonido" (las que no se entienden se ignoran).
+pub fn parse_choices(text: &str) -> [Option<(usize, usize)>; ROLES.len()] {
+    let mut out = [None; ROLES.len()];
+    for line in text.lines() {
+        let Some((key, rest)) = line.trim().split_once(char::is_whitespace) else { continue };
+        if let (Some(r), Some(c)) = (ROLES.iter().position(|(k, _)| *k == key), parse_choice(rest)) {
+            out[r] = Some(c);
+        }
+    }
+    out
+}
+
+pub fn format_choices(c: &[Option<(usize, usize)>; ROLES.len()]) -> String {
+    ROLES.iter().zip(c).filter_map(|((k, _), v)| v.map(|(b, n)| format!("{k} {b} {n}\n"))).collect()
+}
+
 /// Elección guardada (banco, sonido) de un archivo de texto "banco sonido".
 pub fn parse_choice(text: &str) -> Option<(usize, usize)> {
     let mut it = text.split_whitespace().map(|x| x.parse::<usize>().ok());
@@ -310,5 +336,16 @@ mod tests {
         assert_eq!(parse_choice("12 3\n"), Some((12, 3)));
         assert_eq!(parse_choice("x"), None);
         assert_eq!(parse_choice(""), None);
+    }
+
+    #[test]
+    fn choices_roundtrip_and_ignore_junk() {
+        let mut c = [None; ROLES.len()];
+        c[ROLE_CRASH] = Some((12, 3));
+        c[ROLE_STEP] = Some((0, 0));
+        let t = format_choices(&c);
+        assert_eq!(parse_choices(&t), c);
+        assert_eq!(parse_choices("basura\nsalto x y\ngolpe 4 2\n")[ROLE_PUNCH], Some((4, 2)));
+        assert_eq!(parse_choices("")[ROLE_FALL], None);
     }
 }

@@ -72,9 +72,14 @@ struct App {
     snd_open: bool,
     snd_bank: usize,
     snd_idx: usize,
-    fall_choice: Option<(usize, usize)>,
+    /// Sonido elegido para cada situación (ver `audio::ROLES`) y la que se está asignando en el explorador.
+    choices: [Option<(usize, usize)>; crate::audio::ROLES.len()],
+    snd_role: usize,
+    sfx_requests: Vec<(usize, f32)>,
+    step_dist: f32,
+    crash_cooldown: f32,
+    prev_car_speed: f32,
     fall_sound_played: bool,
-    fall_sound_request: bool,
     /// Último resumen de modelos que no se pudieron cargar.
     load_stats: String,
     /// CJ cargado en segundo plano, su canal, y el estado de su animación.
@@ -387,7 +392,7 @@ impl App {
         let mut char_update: Option<(f32, Option<f32>)> = None;
         let anim_caption = self.anim_caption();
         let body_caption = self.body_caption();
-        let snd_caption = self.snd_open.then(|| format!("EXPLORADOR DE SONIDOS (BCO = BANCO, SON = SONIDO, OIR, USAR = GRITO DE CAIDA): {}", self.sound_label()));
+        let snd_caption = self.snd_open.then(|| format!("EXPLORADOR DE SONIDOS (BCO = BANCO, SON = SONIDO, ROL = CAMBIAR PARA QUE SITUACION, USAR = ASIGNAR): {}", self.sound_label()));
         let (sw, sh) = self.window.as_ref().map(|w| (w.inner_size().width as f32, w.inner_size().height as f32)).unwrap_or((1.0, 1.0));
         let mut stick_knob: Option<(i8, i8)> = None;
         let vehicle_mats = self.vehicle_matrices();
@@ -419,8 +424,12 @@ impl App {
                         p.pos = [right[0], right[1], sim.pos[2] + 0.6];
                         p.vz = 0.0;
                         self.driving = false;
+                        self.sfx_requests.push((crate::audio::ROLE_DOOR, 0.8));
                     }
-                    (false, Some(_), Some(_)) if car_ui == CarUi::Near => self.driving = true,
+                    (false, Some(_), Some(_)) if car_ui == CarUi::Near => {
+                        self.driving = true;
+                        self.sfx_requests.push((crate::audio::ROLE_DOOR, 0.8));
+                    }
                     _ => {}
                 }
             }
@@ -433,6 +442,14 @@ impl App {
                     vehicle::Input { throttle: 0.0, steer: 0.0, handbrake: true }
                 };
                 sim.step(&self.physics, &v.handling, &v.model.spec, input, dt);
+                // Choque: el coche pierde de golpe mucha velocidad.
+                let sp = sim.speed.abs();
+                let lost = self.prev_car_speed - sp;
+                self.prev_car_speed = sp;
+                if self.driving && lost > 3.5 && self.crash_cooldown <= 0.0 {
+                    self.crash_cooldown = 0.5;
+                    self.sfx_requests.push((crate::audio::ROLE_CRASH, (lost / 12.0).clamp(0.35, 1.0)));
+                }
                 if sim.pos[2] < -3.0 {
                     // Se cayó fuera del mapa: vuelve a aparecer en el aire sobre su sitio.
                     sim.pos[2] = 30.0;
@@ -590,8 +607,9 @@ impl App {
             None if self.player.is_none() => self.update_character(dt, 0.0, None),
             None => {}
         }
-        if std::mem::take(&mut self.fall_sound_request) {
-            self.play_fall_sound();
+        self.crash_cooldown = (self.crash_cooldown - dt).max(0.0);
+        for (role, vol) in std::mem::take(&mut self.sfx_requests) {
+            self.play_role(role, vol);
         }
     }
 
@@ -603,7 +621,21 @@ impl App {
                 match res {
                     Ok(i) => {
                         logfile::line(&format!("SONIDOS: {} BANCOS LEIDOS", i.banks.len()));
-                        self.fall_choice = std::fs::read_to_string(format!("{SOUND_LOG_DIR}/sonido_caida.txt")).ok().and_then(|t| crate::audio::parse_choice(&t)).filter(|&(b, n)| i.banks.get(b).is_some_and(|k| n < k.sounds.len()));
+                        let saved = std::fs::read_to_string(format!("{SOUND_LOG_DIR}/sonidos.txt")).unwrap_or_default();
+                        self.choices = crate::audio::parse_choices(&saved);
+                        // Archivo antiguo con solo el sonido de caída.
+                        if self.choices[0].is_none() {
+                            self.choices[0] = std::fs::read_to_string(format!("{SOUND_LOG_DIR}/sonido_caida.txt")).ok().and_then(|t| crate::audio::parse_choice(&t));
+                        }
+                        for c in self.choices.iter_mut() {
+                            if c.is_some_and(|(b, n)| !i.banks.get(b).is_some_and(|k| n < k.sounds.len())) {
+                                *c = None;
+                            }
+                        }
+                        // Pasos: por defecto el primer banco del archivo FEET (sonidos de pisadas).
+                        if self.choices[crate::audio::ROLE_STEP].is_none() {
+                            self.choices[crate::audio::ROLE_STEP] = i.banks.iter().position(|b| b.pak.eq_ignore_ascii_case("FEET")).map(|b| (b, 0));
+                        }
                         if self.sound.is_none() {
                             self.sound = sound::SoundPlayer::new(&self.android);
                         }
@@ -761,6 +793,9 @@ impl App {
         // Caída y aterrizaje: se mide la velocidad máxima de bajada en el aire y al tocar suelo se elige la animación.
         let airborne = !p.on_ground && !p.no_ground && p.climb.is_none();
         if airborne {
+            if !self.was_air && p.vz > 3.0 {
+                self.sfx_requests.push((crate::audio::ROLE_JUMP, 0.8));
+            }
             self.was_air = true;
             self.fall_speed_max = self.fall_speed_max.max(-p.vz);
             self.fall_air_time += dt;
@@ -769,9 +804,11 @@ impl App {
                 if self.fall_speed_max > 13.0 && self.fall_air_time > 0.55 {
                     self.land_timer = 1.4;
                     self.land_hard = true;
+                    self.sfx_requests.push((crate::audio::ROLE_LAND, 1.0));
                 } else if self.fall_speed_max > 7.5 {
                     self.land_timer = 0.55;
                     self.land_hard = false;
+                    self.sfx_requests.push((crate::audio::ROLE_LAND, 0.6));
                 }
             }
             self.was_air = false;
@@ -786,6 +823,7 @@ impl App {
             self.punch_count += 1;
             self.punch_anim = set.iter().find_map(|n| c.find_anim(n));
             if let Some(i) = self.punch_anim {
+                self.sfx_requests.push((crate::audio::ROLE_PUNCH, 0.9));
                 self.punch_timer = c.anim_duration(i).clamp(0.2, 1.5);
                 self.cj_time = 0.0;
                 self.cj_anim = None;
@@ -794,7 +832,7 @@ impl App {
         let (punching, landing, land_hard, falling) = (self.punch_timer > 0.0 && self.punch_anim.is_some(), self.land_timer > 0.0, self.land_hard, airborne && self.fall_air_time > 0.45 && p.vz < -6.0);
         if falling && !self.fall_sound_played {
             self.fall_sound_played = true;
-            self.fall_sound_request = true;
+            self.sfx_requests.push((crate::audio::ROLE_FALL, 1.0));
         }
         if p.on_ground {
             self.fall_sound_played = false;
@@ -839,6 +877,17 @@ impl App {
         let ref_speed = if speed > 5.4 { SPRINT_SPEED } else if speed > 2.9 { JOG_SPEED } else { WALK_SLOW };
         let rate = if loco { (speed / ref_speed).clamp(0.7, 1.35) } else { 1.0 };
         self.cj_time += dt * rate;
+        // Pisadas: una por zancada.
+        if loco {
+            self.step_dist += speed * dt;
+            let stride = if speed > 5.4 { 2.6 } else if speed > 2.9 { 2.0 } else { 1.1 };
+            if self.step_dist >= stride {
+                self.step_dist -= stride;
+                self.sfx_requests.push((crate::audio::ROLE_STEP, 0.5));
+            }
+        } else {
+            self.step_dist = 0.0;
+        }
         // En el aire las animaciones de salto se reproducen una sola vez (no en bucle: parecería un segundo salto) y
         // los pies se quedan a la altura que dicta la física (si no, la propia animación sumaría otra subida).
         let air = ((!p.on_ground && !p.no_ground) || p.climb.is_some()) && self.test_anim.is_none();
@@ -857,13 +906,13 @@ impl App {
     }
 
     /// Reproduce el sonido (banco, sonido) del índice de audio del juego.
-    fn play_sfx(&mut self, bank: usize, idx: usize) -> bool {
+    fn play_sfx(&mut self, bank: usize, idx: usize, volume: f32) -> bool {
         let Some(sfx) = self.sfx.as_ref() else { return false };
         let Some((pcm, rate)) = sfx.pcm(bank, idx) else { return false };
         if self.sound.is_none() {
             self.sound = sound::SoundPlayer::new(&self.android);
         }
-        match self.sound.as_mut().map(|s| s.play(&pcm, rate, 1.0)) {
+        match self.sound.as_mut().map(|s| s.play(&pcm, rate, volume)) {
             Some(Ok(())) => true,
             Some(Err(e)) => {
                 logfile::line(&format!("SONIDO: no se pudo reproducir ({e})"));
@@ -873,10 +922,12 @@ impl App {
         }
     }
 
-    /// Grito de CJ al caer, si se ha elegido uno en el explorador de sonidos.
-    fn play_fall_sound(&mut self) {
-        if let Some((b, i)) = self.fall_choice {
-            self.play_sfx(b, i);
+    /// Reproduce el sonido asignado a una situación. Caída y aterrizaje usan el de choque del coche si no tienen uno propio.
+    fn play_role(&mut self, role: usize, volume: f32) {
+        use crate::audio::{ROLE_CRASH, ROLE_FALL, ROLE_LAND};
+        let choice = self.choices[role].or_else(|| if role == ROLE_FALL || role == ROLE_LAND { self.choices[ROLE_CRASH] } else { None });
+        if let Some((b, i)) = choice {
+            self.play_sfx(b, i, volume);
         }
     }
 
@@ -885,7 +936,7 @@ impl App {
         let Some(sfx) = self.sfx.as_ref() else { return "SONIDOS: AUN CARGANDO O NO DISPONIBLES".into() };
         let Some(b) = sfx.banks.get(self.snd_bank) else { return "SONIDOS: SIN BANCO".into() };
         let secs = b.sounds.get(self.snd_idx).map_or(0.0, |s| s.seconds());
-        format!("{} BCO {}/{} SON {}/{} {:.1} S", b.pak, self.snd_bank + 1, sfx.banks.len(), self.snd_idx + 1, b.sounds.len(), secs)
+        format!("PARA {}: {} BCO {}/{} SON {}/{} {:.1} S", crate::audio::ROLES[self.snd_role].1, b.pak, self.snd_bank + 1, sfx.banks.len(), self.snd_idx + 1, b.sounds.len(), secs)
     }
 
     fn sound_button(&mut self, b: Button) {
@@ -918,11 +969,16 @@ impl App {
                 let n = sfx.banks[self.snd_bank].sounds.len().max(1);
                 self.snd_idx = if b == Button::SndNext { (self.snd_idx + 1) % n } else { (self.snd_idx + n - 1) % n };
             }
+            Button::SndHear => {
+                self.snd_role = (self.snd_role + 1) % crate::audio::ROLES.len();
+                let cur = self.choices[self.snd_role].map_or("SIN ELEGIR".to_string(), |(b, i)| format!("BCO {} SON {}", b + 1, i + 1));
+                self.toast = Some((format!("AHORA ASIGNAS: {} (ACTUAL: {})", crate::audio::ROLES[self.snd_role].1, cur), now));
+                return;
+            }
             Button::SndUse => {
-                let choice = (self.snd_bank, self.snd_idx);
-                self.fall_choice = Some(choice);
-                let ok = std::fs::write(format!("{SOUND_LOG_DIR}/sonido_caida.txt"), format!("{} {}\n", choice.0, choice.1)).is_ok();
-                self.toast = Some((format!("SONIDO DE CAIDA: {}{}", self.sound_label(), if ok { " (GUARDADO)" } else { "" }), now));
+                self.choices[self.snd_role] = Some((self.snd_bank, self.snd_idx));
+                let ok = std::fs::write(format!("{SOUND_LOG_DIR}/sonidos.txt"), crate::audio::format_choices(&self.choices)).is_ok();
+                self.toast = Some((format!("ASIGNADO {}{}", self.sound_label(), if ok { " (GUARDADO)" } else { "" }), now));
                 return;
             }
             _ => {}
@@ -931,7 +987,7 @@ impl App {
             s.stop_all();
         }
         let (bank, idx) = (self.snd_bank, self.snd_idx);
-        let played = self.play_sfx(bank, idx);
+        let played = self.play_sfx(bank, idx, 1.0);
         self.toast = Some((format!("{}{}", self.sound_label(), if played { "" } else { " (NO SE PUDO REPRODUCIR)" }), now));
     }
 
@@ -1181,7 +1237,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, punch_pending: false, punch_timer: 0.0, punch_count: 0, punch_anim: None, land_timer: 0.0, land_hard: false, was_air: false, fall_speed_max: 0.0, fall_air_time: 0.0, move_vel: [0.0, 0.0], sound: None, sfx_rx: None, sfx: None, snd_open: false, snd_bank: 0, snd_idx: 0, fall_choice: None, fall_sound_played: false, fall_sound_request: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, punch_pending: false, punch_timer: 0.0, punch_count: 0, punch_anim: None, land_timer: 0.0, land_hard: false, was_air: false, fall_speed_max: 0.0, fall_air_time: 0.0, move_vel: [0.0, 0.0], sound: None, sfx_rx: None, sfx: None, snd_open: false, snd_bank: 0, snd_idx: 0, choices: [None; crate::audio::ROLES.len()], snd_role: 0, sfx_requests: Vec::new(), step_dist: 0.0, crash_cooldown: 0.0, prev_car_speed: 0.0, fall_sound_played: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }
