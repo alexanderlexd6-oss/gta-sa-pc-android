@@ -75,6 +75,9 @@ struct App {
     /// Sonido elegido para cada situación (ver `audio::ROLES`) y la que se está asignando en el explorador.
     choices: [Option<(usize, usize)>; crate::audio::ROLES.len()],
     snd_role: usize,
+    /// Sonidos por defecto de cada situación (se elige uno al azar) y semilla del azar.
+    pools: [Vec<(usize, usize)>; crate::audio::ROLES.len()],
+    rng: u32,
     sfx_requests: Vec<(usize, f32)>,
     step_dist: f32,
     crash_cooldown: f32,
@@ -632,10 +635,11 @@ impl App {
                                 *c = None;
                             }
                         }
-                        // Pasos: por defecto el primer banco del archivo FEET (sonidos de pisadas).
-                        if self.choices[crate::audio::ROLE_STEP].is_none() {
-                            self.choices[crate::audio::ROLE_STEP] = i.banks.iter().position(|b| b.pak.eq_ignore_ascii_case("FEET")).map(|b| (b, 0));
+                        // Sonidos por defecto de las listas de la comunidad.
+                        for (role, pak, bank, lo, hi) in crate::audio::DEFAULT_POOLS {
+                            self.pools[role] = i.pool(pak, bank, lo, hi);
                         }
+                        logfile::line(&format!("SONIDOS POR DEFECTO: {:?}", self.pools.iter().map(|p| p.len()).collect::<Vec<_>>()));
                         if self.sound.is_none() {
                             self.sound = sound::SoundPlayer::new(&self.android);
                         }
@@ -922,10 +926,12 @@ impl App {
         }
     }
 
-    /// Reproduce el sonido asignado a una situación. Caída y aterrizaje usan el de choque del coche si no tienen uno propio.
+    /// Reproduce el sonido de una situación: el que eligió el jugador o, si no, uno al azar de los de por defecto.
     fn play_role(&mut self, role: usize, volume: f32) {
-        use crate::audio::{ROLE_CRASH, ROLE_FALL, ROLE_LAND};
-        let choice = self.choices[role].or_else(|| if role == ROLE_FALL || role == ROLE_LAND { self.choices[ROLE_CRASH] } else { None });
+        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let r = (self.rng >> 8) as usize;
+        let pick = |pool: &Vec<(usize, usize)>| (!pool.is_empty()).then(|| pool[r % pool.len()]);
+        let choice = self.choices[role].or_else(|| pick(&self.pools[role]));
         if let Some((b, i)) = choice {
             self.play_sfx(b, i, volume);
         }
@@ -1237,7 +1243,7 @@ fn android_main(app: AndroidApp) {
             return;
         }
     };
-    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, punch_pending: false, punch_timer: 0.0, punch_count: 0, punch_anim: None, land_timer: 0.0, land_hard: false, was_air: false, fall_speed_max: 0.0, fall_air_time: 0.0, move_vel: [0.0, 0.0], sound: None, sfx_rx: None, sfx: None, snd_open: false, snd_bank: 0, snd_idx: 0, choices: [None; crate::audio::ROLES.len()], snd_role: 0, sfx_requests: Vec::new(), step_dist: 0.0, crash_cooldown: 0.0, prev_car_speed: 0.0, fall_sound_played: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
+    let mut handler = App { android: app, opened_settings: false, base: None, textures_rx: None, model_rx: None, extra: Vec::new(), stream_rx: None, stream_stop: None, cam_shared: Arc::new(Mutex::new(MAP_CENTER)), stream_announced: false, touches: HashMap::new(), held: HashMap::new(), toast: None, physics: CollisionWorld::default(), player: None, jump_pending: false, punch_pending: false, punch_timer: 0.0, punch_count: 0, punch_anim: None, land_timer: 0.0, land_hard: false, was_air: false, fall_speed_max: 0.0, fall_air_time: 0.0, move_vel: [0.0, 0.0], sound: None, sfx_rx: None, sfx: None, snd_open: false, snd_bank: 0, snd_idx: 0, choices: [None; crate::audio::ROLES.len()], snd_role: 0, pools: Default::default(), rng: 12345, sfx_requests: Vec::new(), step_dist: 0.0, crash_cooldown: 0.0, prev_car_speed: 0.0, fall_sound_played: false, load_stats: String::new(), char_rx: None, veh_rx: None, veh: None, veh_sim: None, driving: false, enter_pending: false, cj: None, cj_verts: Vec::new(), cj_anim: None, cj_time: 0.0, cj_yaw: 0.0, cj_offset: 0.0, test_anim: None, ms_physics: 0.0, ms_char: 0.0, last_frame: Instant::now(), fps_since: Instant::now(), fps_frames: 0, gpu: None, window: None };
     if let Err(e) = event_loop.run_app(&mut handler) {
         logfile::line(&format!("El bucle de eventos termino con error: {e}"));
     }

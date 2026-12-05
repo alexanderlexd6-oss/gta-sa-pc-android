@@ -131,6 +131,9 @@ pub struct SfxBank {
 pub struct SfxIndex {
     dir: PathBuf,
     pub banks: Vec<SfxBank>,
+    /// Posición (en BankLkup) del primer banco de cada archivo: los bancos "Bank_001..." de las listas de la comunidad
+    /// cuentan desde ahí, dentro de su archivo.
+    pak_first: std::collections::HashMap<String, usize>,
 }
 
 impl SfxIndex {
@@ -140,6 +143,12 @@ impl SfxIndex {
         let lookup = parse_lookup(&read("BankLkup.dat")?);
         let mut files: std::collections::HashMap<u8, fs::File> = std::collections::HashMap::new();
         let mut banks = Vec::new();
+        let mut pak_first = std::collections::HashMap::new();
+        for (i, e) in lookup.iter().enumerate() {
+            if let Some(n) = names.get(e.pak as usize) {
+                pak_first.entry(n.to_ascii_uppercase()).or_insert(i);
+            }
+        }
         let mut header = vec![0u8; BANK_HEADER];
         for (i, e) in lookup.iter().enumerate() {
             let Some(name) = names.get(e.pak as usize) else { continue };
@@ -160,7 +169,17 @@ impl SfxIndex {
         if banks.is_empty() {
             return Err("ningun banco legible".into());
         }
-        Ok(Self { dir: sfx_dir.to_path_buf(), banks })
+        Ok(Self { dir: sfx_dir.to_path_buf(), banks, pak_first })
+    }
+
+    /// Sonidos `lo..=hi` (numerados desde 1, como en SAAT y las listas de la comunidad) del banco `bank` (desde 1) de un archivo,
+    /// como pares (posición del banco en `banks`, índice de sonido).
+    pub fn pool(&self, pak: &str, bank: usize, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        let Some(first) = self.pak_first.get(&pak.to_ascii_uppercase()) else { return Vec::new() };
+        let want = first + bank.saturating_sub(1);
+        let Some(pos) = self.banks.iter().position(|b| b.index == want && b.pak.eq_ignore_ascii_case(pak)) else { return Vec::new() };
+        let n = self.banks[pos].sounds.len();
+        (lo.max(1)..=hi.min(n)).map(|k| (pos, k - 1)).collect()
     }
 
     /// Muestras de un sonido (PCM de 16 bits mono) y su frecuencia.
@@ -210,6 +229,16 @@ pub fn parse_choices(text: &str) -> [Option<(usize, usize)>; ROLES.len()] {
 pub fn format_choices(c: &[Option<(usize, usize)>; ROLES.len()]) -> String {
     ROLES.iter().zip(c).filter_map(|((k, _), v)| v.map(|(b, n)| format!("{k} {b} {n}\n"))).collect()
 }
+
+/// Sonidos por defecto de cada situación, sacados de las listas de la comunidad (archivo, banco, primer y último sonido, desde 1):
+/// gritos de caída y quejas de aterrizaje de CJ en PAIN_A, sus frases al chocar y al pelear en SPC_PA, pisadas en FEET.
+pub const DEFAULT_POOLS: [(usize, &str, usize, usize, usize); 5] = [
+    (ROLE_FALL, "PAIN_A", 1, 65, 79),
+    (ROLE_LAND, "PAIN_A", 1, 102, 122),
+    (ROLE_PUNCH, "SPC_PA", 3, 40, 52),
+    (ROLE_STEP, "FEET", 1, 1, 9),
+    (ROLE_CRASH, "SPC_PA", 1, 15, 30),
+];
 
 /// Elección guardada (banco, sonido) de un archivo de texto "banco sonido".
 pub fn parse_choice(text: &str) -> Option<(usize, usize)> {
@@ -347,5 +376,37 @@ mod tests {
         assert_eq!(parse_choices(&t), c);
         assert_eq!(parse_choices("basura\nsalto x y\ngolpe 4 2\n")[ROLE_PUNCH], Some((4, 2)));
         assert_eq!(parse_choices("")[ROLE_FALL], None);
+    }
+
+    #[test]
+    fn pools_use_one_based_bank_and_sound_numbers() {
+        let d = std::env::temp_dir().join(format!("gtasa_sfx_pool_{}", std::process::id()));
+        let (sfx, cfg) = (d.join("SFX"), d.join("CONFIG"));
+        fs::create_dir_all(&sfx).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        // Dos bancos seguidos en el archivo "PAIN_A": el segundo tiene 3 sonidos.
+        let (h1, b1) = bank_with(&[(0, -1, 16000), (4, -1, 16000)], 8, 0);
+        let (h2, _) = bank_with(&[(0, -1, 16000), (4, -1, 16000), (8, -1, 16000)], 12, 8 + BANK_HEADER as u32);
+        let mut pak = h1;
+        pak.extend_from_slice(&[0u8; 8]);
+        pak.extend_from_slice(&h2);
+        pak.extend_from_slice(&[0u8; 12]);
+        fs::write(sfx.join("PAIN_A"), &pak).unwrap();
+        let mut names = vec![0u8; 52];
+        names[..6].copy_from_slice(b"PAIN_A");
+        fs::write(cfg.join("PakFiles.dat"), &names).unwrap();
+        let mut lk = vec![0u8, 0xcc, 0xcc, 0xcc];
+        lk.extend_from_slice(&0u32.to_le_bytes());
+        lk.extend_from_slice(&b1.length.to_le_bytes());
+        lk.extend_from_slice(&[0u8, 0xcc, 0xcc, 0xcc]);
+        lk.extend_from_slice(&(8 + BANK_HEADER as u32).to_le_bytes());
+        lk.extend_from_slice(&12u32.to_le_bytes());
+        fs::write(cfg.join("BankLkup.dat"), lk).unwrap();
+        let idx = SfxIndex::load(&sfx, &cfg).unwrap();
+        assert_eq!(idx.pool("pain_a", 2, 2, 99), vec![(1, 1), (1, 2)], "banco 2, sonidos 2 y 3 (limitado a los que hay)");
+        assert_eq!(idx.pool("PAIN_A", 1, 1, 1), vec![(0, 0)]);
+        assert!(idx.pool("FEET", 1, 1, 1).is_empty());
+        assert!(idx.pool("PAIN_A", 9, 1, 1).is_empty());
+        let _ = fs::remove_dir_all(&d);
     }
 }
